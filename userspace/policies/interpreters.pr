@@ -49,21 +49,25 @@ allow subject subj:daemon_phpfpm object obj:posix_fd_abi events { posix_fd } max
 allow subject subj:web_php       object obj:posix_fd_abi events { posix_fd } max_prov remote;
 allow subject subj:rt_*          object obj:posix_fd_abi events { posix_fd } max_prov remote;
 
-# 4. Scoped anonymous JIT permissions ONLY for JIT-capable language VMs
-#    (HotSpot JVM, V8/Node/Deno/Bun, PHP Zend OPcache JIT, LuaJIT, Ruby YJIT, Python ctypes, .NET)
-allow subject subj:daemon_phpfpm object obj:interp_php_fpm events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:web_php       object obj:interp_php_cli events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_php        object obj:interp_php_cli events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_java       object obj:interp_java    events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_python     object obj:interp_python  events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_node       object obj:interp_node    events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_node       object obj:interp_deno    events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_node       object obj:interp_bun     events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_ruby       object obj:interp_ruby    events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_perl       object obj:interp_perl    events { open, read, exec, mmap_exec } max_prov remote;
-allow subject subj:rt_lua        object obj:interp_lua     events { open, read, exec, mmap_exec } max_prov remote;
-allow subject subj:rt_lua        object obj:interp_luajit  events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
-allow subject subj:rt_dotnet     object obj:interp_dotnet  events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+# 4. Scoped runtime mapping & anonymous JIT permissions ONLY for JIT-capable language VMs.
+#    NOTE: `exec` is granted ONLY at `max_prov auth_local` (for initial daemon/CLI startup) and
+#    NEVER at `max_prov remote`, preventing "living-off-the-interpreter" (`php -r`, `python3 -c`,
+#    `node -e`, `bash -c`) RCE re-exec once a process is tainted with REMOTE network provenance!
+allow subject * object obj:interp_* events { open, read, exec, mmap_exec } max_prov auth_local;
+
+allow subject subj:daemon_phpfpm object obj:interp_php_fpm events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:web_php       object obj:interp_php_cli events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_php        object obj:interp_php_cli events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_java       object obj:interp_java    events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_python     object obj:interp_python  events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_node       object obj:interp_node    events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_node       object obj:interp_deno    events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_node       object obj:interp_bun     events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_ruby       object obj:interp_ruby    events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_perl       object obj:interp_perl    events { open, read, mmap_exec } max_prov remote;
+allow subject subj:rt_lua        object obj:interp_lua     events { open, read, mmap_exec } max_prov remote;
+allow subject subj:rt_lua        object obj:interp_luajit  events { open, read, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_dotnet     object obj:interp_dotnet  events { open, read, mmap_exec, anon_jit } max_prov remote;
 
 # 5. Core RCE / Deserialization / Shell-Drop Hard-Stops for Managed Runtimes:
 #    Any runtime tainted with REMOTE network provenance can NEVER execve("/bin/sh"), mknod, or setuid!

@@ -53,7 +53,7 @@ Parses native ELF64 binaries directly via `<elf.h>` (including static C/Rust and
 - Emits a self-contained `.pr` policy with optional SHA-256 pinning (`--pin-sha256`), an `execve` `transition` rule, exact `.so` `open, read, mmap_exec` grants, `mux.sock` access only if networking symbols exist, and `deny ... events { exec } max_prov auth_local` when no process-spawning symbols exist.
 
 ### 2.2 `sure scan-runtime` — Multi-Language Script & Archive Hardening
-Scans single files, `.jar`/`.war`/`.phar` archives, `.class` bytecode (`0xCAFEBABE`), or entire application directories across nine runtime ecosystems:
+Scans single files, `.jar`/`.war`/`.phar` archives, `.class` bytecode (`0xCAFEBABE`), or entire application directories across nine runtime ecosystems. Interpreter binaries receive `{ open, read, mmap_exec[, anon_jit] }` at `max_prov remote` (for runtime execution) while `exec` (`PEV_EXEC`) is **never** granted at `max_prov remote`—preventing "living-off-the-interpreter" (`php -r`, `python3 -c`, `node -e`, `bash -c`) RCE re-execution once a worker is tainted with `REMOTE` provenance:
 
 | Language / Runtime | Extensions / Formats | Inferred Capabilities & Automatic Hard-Stops |
 | :--- | :--- | :--- |

@@ -469,8 +469,14 @@ int sure_cmd_analyze_elf(int argc, char **argv)
 	emit_file_stmt(out, target_bin, exe_lbl, pin_sha, NULL);
 	fprintf(out, "transition subject * exec %s -> %s type daemon fd_crypto on;\n",
 		exe_lbl, subj_lbl);
-	fprintf(out, "allow subject %s object %s events { open, read, exec, mmap_exec } max_prov auth_local;\n",
+	fprintf(out, "allow subject subj:boot object %s events { open, read, exec, mmap_exec } max_prov auth_local;\n",
+		exe_lbl);
+	fprintf(out, "allow subject %s object %s events { open, read, mmap_exec } max_prov remote;\n",
 		subj_lbl, exe_lbl);
+	if (ec.has_exec) {
+		fprintf(out, "allow subject %s object %s events { exec } max_prov auth_local;\n",
+			subj_lbl, exe_lbl);
+	}
 
 	char real_interp[PATH_MAX] = "";
 	if (ec.interp[0]) {
@@ -966,7 +972,7 @@ static void walk_runtime_dir(struct runtime_scan *rs, const char *dir_path,
 
 static void emit_runtime_interpreter_bins(FILE *out, enum runtime_lang lang,
 					  const char *subj_lbl, bool pin_sha,
-					  bool allow_jit)
+					  bool allow_jit, bool allow_local_exec)
 {
 	struct interp_cand {
 		enum runtime_lang lang;
@@ -999,8 +1005,19 @@ static void emit_runtime_interpreter_bins(FILE *out, enum runtime_lang lang,
 				   realpath(cands[i].path, realp)) ?
 				  realp : cands[i].path;
 		emit_file_stmt(out, use, cands[i].lbl, pin_sha, NULL);
-		fprintf(out, "allow subject %s object %s events { open, read, exec, mmap_exec%s } max_prov remote;\n",
+		/*
+		 * Runtime mapping/JIT is allowed while serving REMOTE traffic,
+		 * NEVER `exec` -- preventing "living-off-the-interpreter"
+		 * (`php -r`, `python3 -c`, `node -e`) RCE re-exec from REMOTE!
+		 */
+		fprintf(out, "allow subject subj:boot object %s events { open, read, exec, mmap_exec } max_prov auth_local;\n",
+			cands[i].lbl);
+		fprintf(out, "allow subject %s object %s events { open, read, mmap_exec%s } max_prov remote;\n",
 			subj_lbl, cands[i].lbl, allow_jit ? ", anon_jit" : "");
+		if (allow_local_exec) {
+			fprintf(out, "allow subject %s object %s events { exec } max_prov auth_local;\n",
+				subj_lbl, cands[i].lbl);
+		}
 	}
 }
 
@@ -1091,16 +1108,19 @@ int sure_cmd_scan_runtime(int argc, char **argv)
 	}
 
 	emit_runtime_interpreter_bins(out, rs->primary_lang, subj_lbl, pin_sha,
-				      rs->needs_jit);
+				      rs->needs_jit, rs->needs_exec);
 
 	/* Label & pin every scanned application script / archive / class */
 	for (int i = 0; i < rs->file_cnt; i++) {
 		char flbl[32];
 		make_safe_label("obj:code_", rs->files[i], flbl);
 		emit_file_stmt(out, rs->files[i], flbl, pin_sha, NULL);
-		fprintf(out, "allow subject %s object %s events { open, read%s } max_prov remote;\n",
-			subj_lbl, flbl,
-			rs->primary_lang == LANG_SHELL ? ", exec" : "");
+		fprintf(out, "allow subject %s object %s events { open, read } max_prov remote;\n",
+			subj_lbl, flbl);
+		if (rs->primary_lang == LANG_SHELL) {
+			fprintf(out, "allow subject %s object %s events { exec } max_prov auth_local;\n",
+				subj_lbl, flbl);
+		}
 	}
 
 	/* For shell scripts, emit explicit allowlist of discovered external commands */
