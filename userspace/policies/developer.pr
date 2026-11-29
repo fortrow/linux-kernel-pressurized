@@ -1,0 +1,82 @@
+# Pressure + sfw Declarative Policy Profile: Local Machine Developer Workstation
+# Purpose: Agile, friction-free local software development (compilers, Git, debuggers,
+#          PHP, Java, Python, Node/Deno/Bun, Ruby, Perl, Lua, Go, Rust, .NET, Bash)
+#          while keeping network-facing REMOTE provenance hard-stopped against RCE.
+#
+# Production builds should instead run policies synthesized by:
+#   sure analyze-elf <bin> --pin-sha256    and    sure scan-runtime <app> --pin-sha256
+#
+# Validate with: sure check developer.pr
+# Apply live:    sure load developer.pr
+
+define $WAN_IF = eth0;
+
+set mode targeted;
+
+# 1. Workstation / dev VM devices
+device /dev/tty1 label dev:seat_tty class seat_tty origin local max_sessions 4 optional;
+device /dev/tty2 label dev:seat_tty class seat_tty origin local max_sessions 4 optional;
+netdev lo label dev:net_lo class net_lo origin local;
+netdev $WAN_IF label dev:net_wan class net_ext origin remote optional;
+
+# 2. Include base managed-runtime & interpreter rules (PHP, Java, Python, JS, Ruby, Perl, Lua, .NET, sh/bash)
+include "interpreters.pr";
+
+# 3. Local developer ergonomic grants (AUTH_LOCAL only -- never granted to REMOTE!)
+#    - POSIX FD ABI (slots 3..63 redirections, close_range/FD cleanup loops, build systems)
+#    - Anonymous JIT for local test runs (V8, JVM, PHP OPcache JIT, LuaJIT, Rust proc-macros, PyPy)
+allow subject subj:user_* object obj:posix_fd_abi events { posix_fd } max_prov auth_local;
+allow subject subj:user_* object *                events { anon_jit } max_prov auth_local;
+
+# Even on a developer machine, any process tainted with REMOTE network provenance cannot drop to a shell!
+deny subject subj:user_dev object * events { mknod, setuid } max_prov remote;
+deny subject subj:daemon_* object * events { exec, mknod, setuid } max_prov remote;
+
+# 4. AF_UNIX IPC for local builds, language servers, Docker/Podman sockets, socketpairs & sfw broker
+unix_socket flush;
+unix_socket allow subject subj:boot type any ops { create, socketpair, bind, connect, send, recv, pass_fd } endpoint * peer * max_prov auth_local;
+unix_socket allow subject subj:pressure_authd type stream ops { create, bind, send, recv } endpoint /run/pressure/authd.sock peer * max_prov auth_local;
+unix_socket allow subject * type stream ops { pass_fd, send, recv } endpoint /run/systemd/journal/stdout peer subj:boot max_prov remote;
+unix_socket allow subject subj:user_* type any ops { create, socketpair, send, recv, pass_fd } endpoint pair:subj:user_* peer subj:user_* max_prov auth_local;
+unix_socket allow subject subj:rt_*   type any ops { create, socketpair, send, recv } endpoint pair:subj:rt_* peer subj:rt_* max_prov remote;
+unix_socket allow subject subj:user_* type any ops { create, bind, connect, send, recv, pass_fd } endpoint /tmp/* peer * max_prov auth_local;
+unix_socket allow subject subj:user_* type any ops { create, bind, connect, send, recv, pass_fd } endpoint /run/user/* peer * max_prov auth_local;
+unix_socket allow subject subj:user_* type stream ops { create, connect, send, recv } endpoint /run/pressure/sfw/mux.sock peer subj:sfw_worker max_prov auth_local;
+unix_socket allow subject subj:rt_*   type stream ops { create, connect, send, recv } endpoint /run/pressure/sfw/mux.sock peer subj:sfw_worker max_prov remote;
+
+# 5. Developer sfw_socket rules: localhost dev servers + outbound HTTPS/HTTP/SSH/Git/DNS + Java4Shell JNDI blocks
+sfw_socket flush;
+sfw_socket deny connect subject subj:rt_java uid * dst 0.0.0.0/0 ports 389 dev * max_prov remote;
+sfw_socket deny connect subject subj:rt_java uid * dst ::/0      ports 389 dev * max_prov remote;
+sfw_socket deny connect subject subj:rt_java uid * dst 0.0.0.0/0 ports 636 dev * max_prov remote;
+sfw_socket deny connect subject subj:rt_java uid * dst ::/0      ports 636 dev * max_prov remote;
+sfw_socket deny connect subject subj:rt_java uid * dst 0.0.0.0/0 ports 1099 dev * max_prov remote;
+sfw_socket deny connect subject subj:rt_java uid * dst ::/0      ports 1099 dev * max_prov remote;
+sfw_socket deny connect subject subj:rt_java uid * dst 0.0.0.0/0 ports 1389 dev * max_prov remote;
+sfw_socket deny connect subject subj:rt_java uid * dst ::/0      ports 1389 dev * max_prov remote;
+
+sfw_socket allow any uid * dst 127.0.0.0/8 ports * dev dev:net_lo max_prov auth_local;
+sfw_socket allow any uid * dst ::1/128     ports * dev dev:net_lo max_prov auth_local;
+sfw_socket allow bind subject subj:user_* uid * dst 127.0.0.1/32 ports 1024-65535 dev * max_prov auth_local;
+sfw_socket allow bind subject subj:user_* uid * dst ::1/128      ports 1024-65535 dev * max_prov auth_local;
+sfw_socket allow connect subject subj:user_* uid * dst 0.0.0.0/0 ports 22  dev * max_prov auth_local;
+sfw_socket allow connect subject subj:user_* uid * dst ::/0      ports 22  dev * max_prov auth_local;
+sfw_socket allow connect subject subj:user_* uid * dst 0.0.0.0/0 ports 80  dev * max_prov auth_local;
+sfw_socket allow connect subject subj:user_* uid * dst ::/0      ports 80  dev * max_prov auth_local;
+sfw_socket allow connect subject subj:user_* uid * dst 0.0.0.0/0 ports 443 dev * max_prov auth_local;
+sfw_socket allow connect subject subj:user_* uid * dst ::/0      ports 443 dev * max_prov auth_local;
+sfw_socket allow send uid * dst 0.0.0.0/0 ports 53 dev * max_prov auth_local;
+sfw_socket allow recv uid * dst 0.0.0.0/0 ports 53 dev * max_prov auth_local;
+sfw_socket allow send uid * dst ::/0      ports 53 dev * max_prov auth_local;
+sfw_socket allow recv uid * dst ::/0      ports 53 dev * max_prov auth_local;
+
+# 6. Workstation packet firewall: drop unsolicited inbound WAN traffic
+sfw_chain flush;
+sfw_nat flush;
+sfw_chain policy input drop;
+sfw_chain policy forward drop;
+sfw_chain policy output accept;
+sfw_chain allow input proto all in * out * src * dst * state established;
+sfw_chain allow input proto icmp in * out * src * dst *;
+
+set enforce on;

@@ -15,6 +15,18 @@
 /* Boot & Session Stages */
 #define PRESSURE_STAGE_PRELOGIN		0
 #define PRESSURE_STAGE_POSTLOGIN	1
+#define PRESSURE_STAGE_BOOT_SEALED	2
+
+/* Policy Enforcement Profiles (SELinux-compatible modes + MLS) */
+#define PRESSURE_MODE_TARGETED		0
+#define PRESSURE_MODE_MINIMUM		1
+#define PRESSURE_MODE_STRICT		2
+#define PRESSURE_MODE_MLS		3
+
+/* Boot Manifest Verification Modes */
+#define PRESSURE_BOOT_MANIFEST_OFF	0
+#define PRESSURE_BOOT_MANIFEST_RECORD	1
+#define PRESSURE_BOOT_MANIFEST_ENFORCE	2
 
 /* Read-only tty1 session verification via the Pressure session securityfs node. */
 struct pressure_session_query {
@@ -66,7 +78,9 @@ struct pressure_session_query {
 #define PEV_PROC_SELF_FD		(1U << 17)
 #define PEV_LOCAL_CALLBACK		(1U << 18)
 #define PEV_LOCAL_CALLBACK_RELAY	(1U << 19)
-#define PEV_ALL				0x3ffffU
+#define PEV_ANON_JIT			(1U << 20)
+#define PEV_POSIX_FD			(1U << 21)
+#define PEV_ALL				0x3fffffU
 
 #define SFW_LOCAL_PROXY_PORT		18443
 
@@ -81,11 +95,14 @@ struct pressure_session_query {
 #define PUNIX_OP_ALL			0x7fU
 
 /* File / Inode Policy Flags (stored in security.pressure xattr) */
-#define PRESSURE_XATTR_MAGIC		0x50525352U /* 'PRSR' */
+#define PRESSURE_XATTR_MAGIC		0x50525352U /* 'PRSR' v1 */
+#define PRESSURE_XATTR_MAGIC_V2		0x50525332U /* 'PRS2' v2: MLS + SHA-256 */
 #define PRESSURE_FILE_LOCAL_ONLY	(1U << 0)
 #define PRESSURE_FILE_USER_PRIVATE	(1U << 1)
 #define PRESSURE_FILE_AUTHD_VAULT	(1U << 2)
 #define PRESSURE_FILE_PROTECTED		(1U << 3)
+#define PRESSURE_FILE_HASH_PINNED	(1U << 4)
+#define PRESSURE_FILE_MLS_TAGGED	(1U << 5)
 
 #define XATTR_PRESSURE_SUFFIX		"pressure"
 #define XATTR_NAME_PRESSURE		"security.pressure"
@@ -96,6 +113,18 @@ struct pressure_xattr_disk {
 	__u64 file_pub_id;
 	__u32 owner_pub_uid;
 	char  label[32];
+} __attribute__((packed));
+
+struct pressure_xattr_disk_v2 {
+	__u32 magic;
+	__u32 flags;
+	__u64 file_pub_id;
+	__u32 owner_pub_uid;
+	char  label[32];
+	__u16 mls_min_level;
+	__u16 mls_max_level;
+	__u64 mls_cats;
+	__u8  sha256[32];
 } __attribute__((packed));
 
 /*
@@ -122,7 +151,13 @@ struct pressure_xattr_disk {
 #define SFW_OP_SHUTDOWN			15
 
 #define SFW_FLAG_NONBLOCK		0x0001U
+#define SFW_FLAG_STREAM_PIPE		0x0002U
+#define SFW_FLAG_DGRAM_PIPE		0x0004U
+#define SFW_FLAG_NOTIFY_READY		0x0008U
+#define SFW_FLAG_CTRL_BY_TOKEN		0x0010U
 #define SFW_FLAG_REMOTE_TAINT		0x8000U
+
+#define SFW_DGRAM_MAGIC			0x53464447U /* 'SFDG' */
 
 #define SFW_SOCKOPT_REUSEADDR		1
 #define SFW_SOCKOPT_REUSEPORT		2
@@ -166,6 +201,15 @@ struct sfw_resp_hdr {
 	__u32 payload_len;
 } __attribute__((packed));
 
+struct sfw_dgram_hdr {
+	__u32 magic;
+	__u16 family;
+	__be16 peer_port;
+	__be32 peer_addr;
+	__u8  peer_addr6[16];
+	__u32 payload_len;
+} __attribute__((packed));
+
 struct sfw_firewall_rule {
 	__u32 action;       /* SFW_RULE_ALLOW / SFW_RULE_DENY */
 	__u32 direction;    /* SFW_DIR_* */
@@ -180,6 +224,7 @@ struct sfw_firewall_rule {
 	__u16 port_max;
 	__u64 sock_pub_id;  /* 0 = wildcard */
 	char  dev_label[32];
+	char  subj_label[32]; /* "" or "*" = wildcard */
 };
 
 #endif /* _UAPI_LINUX_SFW_H */

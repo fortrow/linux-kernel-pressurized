@@ -8,6 +8,8 @@
 #define PRESSURE_PUB_FD_BIT		0x40000000U
 #define PRESSURE_PUB_FD_MASK		0x3fffffffU
 #define PRESSURE_MAX_PRIV_FD		16384U
+#define PRESSURE_SHELL_DUP_MAX		63U
+#define PRESSURE_MIN_RAND_PRIV_FD	64U
 #define PRESSURE_FDSLOT_PREOPENED	(1U << 0)
 
 struct files_struct;
@@ -18,7 +20,6 @@ struct pressure_fd_slot {
 	u16 nonce;
 	u16 last_nonce;
 	u32 flags;
-	u64 file_priv_id;
 };
 
 #ifdef CONFIG_SECURITY_PRESSURE
@@ -35,6 +36,7 @@ int pressure_vfs_decode_fd_rcu(struct files_struct *files, unsigned int fd,
 void pressure_vfs_release_slot(struct fdtable *fdt, unsigned int priv_fd);
 void pressure_vfs_init_files_key(struct files_struct *files,
 				 const struct files_struct *oldf);
+bool pressure_vfs_allow_fixed_dup2(unsigned int newfd);
 void pressure_vfs_report_bad_fd(unsigned int bad_fd, int reason);
 #else
 static inline int pressure_vfs_encode_new_fd(struct files_struct *files,
@@ -69,6 +71,11 @@ static inline void pressure_vfs_release_slot(struct fdtable *fdt,
 static inline void pressure_vfs_init_files_key(struct files_struct *files,
 					       const struct files_struct *oldf)
 {
+}
+static inline bool pressure_vfs_allow_fixed_dup2(unsigned int newfd)
+{
+	(void)newfd;
+	return true;
 }
 static inline void pressure_vfs_report_bad_fd(unsigned int bad_fd, int reason)
 {

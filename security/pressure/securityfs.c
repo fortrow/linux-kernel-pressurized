@@ -6,6 +6,7 @@
 
 #include <linux/kernel.h>
 #include <linux/fs.h>
+#include <linux/fdtable.h>
 #include <linux/init.h>
 #include <linux/security.h>
 #include <linux/seq_file.h>
@@ -14,6 +15,7 @@
 #include <linux/namei.h>
 #include <linux/inet.h>
 #include <linux/kdev_t.h>
+#include <linux/hex.h>
 #include "pressure.h"
 
 static DEFINE_MUTEX(secfs_lock);
@@ -24,7 +26,16 @@ static bool caller_is_authd(void)
 	return cb && cb->account_type == PRESSURE_ACCT_AUTHD;
 }
 
-static bool caller_is_local_admin(void)
+static bool caller_has_verified_console_seat(const struct cred *cred)
+{
+	char dev_lbl[32];
+
+	return pressure_get_verified_session_dev(current, cred, dev_lbl,
+						 sizeof(dev_lbl)) &&
+	       !strcmp(dev_lbl, "dev:console_tty1");
+}
+
+static bool caller_can_enter_confinement(void)
 {
 	const struct cred *cred = current_cred();
 	const struct pressure_cred_blob *cb = pressure_cred(cred);
@@ -36,14 +47,56 @@ static bool caller_is_local_admin(void)
 	return capable(CAP_MAC_ADMIN) || capable(CAP_SYS_ADMIN);
 }
 
+static bool caller_is_local_admin(void)
+{
+	const struct cred *cred = current_cred();
+	const struct pressure_cred_blob *cb = pressure_cred(cred);
+
+	if (pressure_effective_prov(current, cred) == PRESSURE_PROV_REMOTE)
+		return false;
+	if (cb && cb->confined && cb->account_type != PRESSURE_ACCT_AUTHD)
+		return false;
+	/*
+	 * Once BOOT_SEALED is engaged on a headless server, stray unconfined
+	 * root processes cannot flush or weaken policies without a verified
+	 * physical local console admin seat (dev:console_tty1) or authd.
+	 */
+	if (READ_ONCE(pressure_stage) == PRESSURE_STAGE_BOOT_SEALED &&
+	    (!cb || cb->account_type != PRESSURE_ACCT_AUTHD) &&
+	    !caller_has_verified_console_seat(cred))
+		return false;
+	return capable(CAP_MAC_ADMIN) || capable(CAP_SYS_ADMIN);
+}
+
+static const char *stage_to_str(int stg)
+{
+	switch (stg) {
+	case PRESSURE_STAGE_POSTLOGIN:   return "POSTLOGIN";
+	case PRESSURE_STAGE_BOOT_SEALED: return "BOOT_SEALED";
+	default:                         return "PRELOGIN";
+	}
+}
+
+static const char *boot_manifest_mode_str(int bm)
+{
+	switch (bm) {
+	case PRESSURE_BOOT_MANIFEST_RECORD:  return "record";
+	case PRESSURE_BOOT_MANIFEST_ENFORCE: return "enforce";
+	default:                             return "off";
+	}
+}
+
 /* 1. status */
 static int status_show(struct seq_file *m, void *v)
 {
 	seq_printf(m, "project:          pressure\n");
 	seq_printf(m, "enforce:          %d\n", READ_ONCE(pressure_enforce));
+	seq_printf(m, "mode:             %s\n",
+		   pressure_mode_str(READ_ONCE(pressure_policy_mode)));
 	seq_printf(m, "stage:            %s\n",
-		   READ_ONCE(pressure_stage) == PRESSURE_STAGE_POSTLOGIN ?
-		   "POSTLOGIN" : "PRELOGIN");
+		   stage_to_str(READ_ONCE(pressure_stage)));
+	seq_printf(m, "boot_manifest:    %s\n",
+		   boot_manifest_mode_str(pressure_boot_manifest_get_mode()));
 	seq_printf(m, "authd_pid:        %d\n", READ_ONCE(pressure_authd_pid));
 	seq_printf(m, "sfw_worker:       %s\n",
 		   READ_ONCE(pressure_sfw_kthread) ? "ACTIVE" : "UNLOADED");
@@ -57,6 +110,7 @@ static int status_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(status);
 
+#ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
 static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct pressure_session_query query;
@@ -92,6 +146,7 @@ static const struct file_operations session_fops = {
 	.unlocked_ioctl = session_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
+#endif /* CONFIG_SECURITY_PRESSURE_DESKTOP */
 
 /* 2. enforce (written by 'press') */
 static ssize_t enforce_read(struct file *file, char __user *buf, size_t count,
@@ -277,9 +332,31 @@ static const struct file_operations auth_grant_fops = {
 	.llseek = noop_llseek,
 };
 
+static bool valid_confine_subj_label(const char *label)
+{
+	static const char allowed[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+	size_t len;
+
+	if (!label || strncmp(label, "subj:", 5) != 0 || !label[5])
+		return false;
+	len = strlen(label);
+	if (len >= 32 || strspn(label + 5, allowed) != len - 5)
+		return false;
+	if (!strcmp(label, "subj:boot") ||
+	    !strcmp(label, "subj:kernel") ||
+	    !strcmp(label, "subj:pressure_authd") ||
+	    !strcmp(label, "subj:sfw_worker"))
+		return false;
+	return true;
+}
+
 /*
- * 6. self_confine (used by 'press exec' to confine a task, set initial
- *    provenance/label, and turn on 31-bit random encrypted FDs)
+ * 6. self_confine (monotonic confinement ONLY:
+ *    - Unconfined local admin ('press exec') may enter confinement with a
+ *      valid non-reserved subject label.
+ *    - Already-confined tasks may ONLY tighten provenance (LOCAL -> REMOTE) or
+ *      enable FD encryption while keeping their existing subject label intact.)
  *    Format: "confine <local|remote> <fd_crypto:0|1> <label>"
  */
 static ssize_t self_confine_write(struct file *file, const char __user *buf,
@@ -287,9 +364,12 @@ static ssize_t self_confine_write(struct file *file, const char __user *buf,
 {
 	char kbuf[128], prov_s[16], label[32];
 	int fd_enc = 1;
+	const struct cred *cur_cred = current_cred();
+	const struct pressure_cred_blob *ocb = pressure_cred(cur_cred);
+	u8 cur_prov = pressure_effective_prov(current, cur_cred);
 	struct cred *new_cred;
 	struct pressure_cred_blob *ncb;
-	const struct pressure_cred_blob *ocb;
+	bool want_remote;
 
 	if (count == 0 || count >= sizeof(kbuf))
 		return -EINVAL;
@@ -304,18 +384,47 @@ static ssize_t self_confine_write(struct file *file, const char __user *buf,
 
 	if (sscanf(kbuf, "confine %15s %d %31s", prov_s, &fd_enc, label) != 3)
 		return -EINVAL;
+	if ((strcmp(prov_s, "local") != 0 && strcmp(prov_s, "remote") != 0) ||
+	    (fd_enc != 0 && fd_enc != 1) ||
+	    !valid_confine_subj_label(label))
+		return -EINVAL;
+
+	want_remote = (strcmp(prov_s, "remote") == 0);
+
+	if (ocb && ocb->confined) {
+		if (strcmp(label, ocb->label) != 0) {
+			pressure_record_violation(current, PVIO_POLICY_DENY, 0,
+						  "self_confine_relabel_denied");
+			return -EPERM;
+		}
+		if (cur_prov == PRESSURE_PROV_REMOTE && !want_remote) {
+			pressure_record_violation(current, PVIO_POLICY_DENY, 0,
+						  "self_confine_prov_escalate");
+			return -EPERM;
+		}
+		if (current->files &&
+		    READ_ONCE(current->files->pressure_fd_mode) && !fd_enc) {
+			pressure_record_violation(current, PVIO_POLICY_DENY, 0,
+						  "self_confine_fd_downgrade");
+			return -EPERM;
+		}
+	} else {
+		if (!caller_can_enter_confinement()) {
+			pressure_record_violation(current, PVIO_POLICY_DENY, 0,
+						  "self_confine_unauth");
+			return -EPERM;
+		}
+	}
 
 	new_cred = prepare_creds();
 	if (!new_cred)
 		return -ENOMEM;
 
-	ocb = pressure_cred(current_cred());
 	ncb = pressure_cred(new_cred);
 	if (ocb)
 		*ncb = *ocb;
 	ncb->confined = 1;
-	if (strcmp(prov_s, "remote") == 0 ||
-	    pressure_effective_prov(current, current_cred()) == PRESSURE_PROV_REMOTE) {
+	if (want_remote || cur_prov == PRESSURE_PROV_REMOTE) {
 		ncb->provenance = PRESSURE_PROV_REMOTE;
 		pressure_taint_task_remote(current);
 	}
@@ -334,14 +443,20 @@ static const struct file_operations self_confine_fops = {
 
 /*
  * 7. label_path (direct kernel inode tagging by 'sure' or 'pressure-authd'
- *    so even ramfs/initramfs paths without xattr backing get full hard-stops!)
- *    Format: "<flags_hex> <owner_pub_uid> <label> <path>"
+ *    so even ramfs/initramfs paths without xattr backing get full hard-stops,
+ *    SHA-256 pinning, and MLS sensitivity ranges immediately!)
+ *    Formats:
+ *      Classic: "<flags_hex> <owner_pub_uid> <label> <path>"
+ *      V2:      "v2 <flags_hex> <owner_pub_uid> <mls_min> <mls_max> <mls_cats_hex> <sha256_64hex_or_-> <label> <path>"
  */
 static ssize_t label_path_write(struct file *file, const char __user *buf,
 				size_t count, loff_t *ppos)
 {
-	char kbuf[256], label[32], path_s[160];
-	unsigned int flags_val, owner_pub_uid;
+	char kbuf[512], label[32], path_s[256], sha_s[68] = "-";
+	unsigned int flags_val = 0, owner_pub_uid = 0, mls_min = 0, mls_max = 0;
+	unsigned long long mls_cats = 0;
+	u8 sha_bytes[32] = {};
+	bool has_v2 = false, has_sha = false;
 	struct path p;
 	struct inode *inode;
 	struct pressure_inode_blob *ib;
@@ -355,9 +470,27 @@ static ssize_t label_path_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 	kbuf[count] = '\0';
 
-	if (sscanf(kbuf, "%x %u %31s %159s", &flags_val, &owner_pub_uid,
-		   label, path_s) != 4)
-		return -EINVAL;
+	if (strncmp(kbuf, "v2 ", 3) == 0) {
+		if (sscanf(kbuf + 3, "%x %u %u %u %llx %67s %31s %255s",
+			   &flags_val, &owner_pub_uid, &mls_min, &mls_max,
+			   &mls_cats, sha_s, label, path_s) != 8)
+			return -EINVAL;
+		if (mls_min > 0xffffU || mls_max > 0xffffU ||
+		    (mls_max && mls_max < mls_min))
+			return -EINVAL;
+		if (strcmp(sha_s, "-") != 0) {
+			if (strlen(sha_s) != 64 ||
+			    hex2bin(sha_bytes, sha_s, 32) < 0)
+				return -EINVAL;
+			has_sha = true;
+			flags_val |= PRESSURE_FILE_HASH_PINNED;
+		}
+		has_v2 = true;
+	} else {
+		if (sscanf(kbuf, "%x %u %31s %255s", &flags_val, &owner_pub_uid,
+			   label, path_s) != 4)
+			return -EINVAL;
+	}
 
 	err = kern_path(path_s, LOOKUP_FOLLOW, &p);
 	if (err)
@@ -368,14 +501,26 @@ static ssize_t label_path_write(struct file *file, const char __user *buf,
 	if (ib) {
 		u64 kpriv = 0;
 
-		ib->flags = flags_val;
+		ib->flags = (ib->flags & ~PRESSURE_XATTR_FLAG_MASK) |
+			    (flags_val & PRESSURE_XATTR_FLAG_MASK);
 		ib->owner_pub_uid = (uid_t)owner_pub_uid;
 		if (owner_pub_uid &&
 		    pressure_lookup_user_kpriv((uid_t)owner_pub_uid, &kpriv,
-					       NULL, NULL, NULL))
+					       NULL, NULL))
 			ib->owner_kpriv_uid = kpriv;
+		if (has_v2) {
+			ib->mls_min_level = (u16)mls_min;
+			ib->mls_max_level = (u16)(mls_max ? mls_max : mls_min);
+			ib->mls_cats = (u64)mls_cats;
+			if (has_sha)
+				memcpy(ib->expected_sha256, sha_bytes, 32);
+			else
+				memset(ib->expected_sha256, 0, 32);
+			pressure_invalidate_inode_integrity(inode);
+		}
 		strscpy(ib->label, label, sizeof(ib->label));
 		ib->initialized = true;
+		pressure_bump_policy_gen_if_not_txn();
 	}
 	path_put(&p);
 	return count;
@@ -492,10 +637,11 @@ static ssize_t sfw_write(struct file *file, const char __user *buf,
 			 size_t count, loff_t *ppos)
 {
 	char kbuf[256], act_s[16], ip_s[64], mask_s[32], dev_lbl[32];
+	char subj_lbl[32] = "*";
 	unsigned int dir, pub_uid, pmin, pmax, max_prov, plen;
 	struct sfw_firewall_rule r = {};
 	char *trimmed;
-	int ret;
+	int n, ret;
 
 	if (!caller_is_local_admin())
 		return -EPERM;
@@ -512,24 +658,29 @@ static ssize_t sfw_write(struct file *file, const char __user *buf,
 	}
 
 	if (strncmp(trimmed, "inet6 ", 6) == 0) {
-		if (sscanf(trimmed + 6, "%15s %u %u %63s %u %u %u %31s %u",
+		n = sscanf(trimmed + 6, "%15s %u %u %63s %u %u %u %31s %u %31s",
 			   act_s, &dir, &pub_uid, ip_s, &plen, &pmin, &pmax,
-			   dev_lbl, &max_prov) != 9)
+			   dev_lbl, &max_prov, subj_lbl);
+		if (n != 9 && n != 10)
 			return -EINVAL;
 		if (plen > 128 || !in6_pton(ip_s, -1, r.ipv6_net, -1, NULL))
 			return -EINVAL;
 		r.family = AF_INET6;
 		r.prefixlen = (u16)plen;
 	} else {
-		if (sscanf(trimmed, "%15s %u %u %63s %31s %u %u %31s %u",
+		n = sscanf(trimmed, "%15s %u %u %63s %31s %u %u %31s %u %31s",
 			   act_s, &dir, &pub_uid, ip_s, mask_s, &pmin, &pmax,
-			   dev_lbl, &max_prov) != 9)
+			   dev_lbl, &max_prov, subj_lbl);
+		if (n != 9 && n != 10)
 			return -EINVAL;
 		if (!in4_pton(ip_s, -1, (u8 *)&r.ipv4_net, -1, NULL) ||
 		    !in4_pton(mask_s, -1, (u8 *)&r.ipv4_mask, -1, NULL))
 			return -EINVAL;
 		r.family = AF_INET;
 	}
+
+	if (strcmp(subj_lbl, "*") != 0 && strncmp(subj_lbl, "subj:", 5) != 0)
+		return -EINVAL;
 
 	r.action = (strcmp(act_s, "allow") == 0) ? SFW_RULE_ALLOW : SFW_RULE_DENY;
 	r.direction = dir;
@@ -538,6 +689,7 @@ static ssize_t sfw_write(struct file *file, const char __user *buf,
 	r.port_max = (u16)pmax;
 	r.max_prov = max_prov;
 	strscpy(r.dev_label, dev_lbl, sizeof(r.dev_label));
+	strscpy(r.subj_label, subj_lbl, sizeof(r.subj_label));
 
 	ret = pressure_sfw_add_rule(&r);
 	return ret < 0 ? ret : (ssize_t)count;
@@ -669,6 +821,219 @@ static const struct file_operations unix_rules_fops = {
 	.release = single_release,
 };
 
+/*
+ * 14. mode ("minimum" | "targeted" | "strict" | "mls")
+ */
+static ssize_t mode_read(struct file *file, char __user *buf, size_t count,
+			 loff_t *ppos)
+{
+	char tmp[32];
+	int len = snprintf(tmp, sizeof(tmp), "%s\n",
+			   pressure_mode_str(READ_ONCE(pressure_policy_mode)));
+
+	return simple_read_from_buffer(buf, count, ppos, tmp, len);
+}
+
+static ssize_t mode_write(struct file *file, const char __user *buf,
+			  size_t count, loff_t *ppos)
+{
+	char kbuf[32], *s;
+	int new_mode;
+
+	if (!caller_is_local_admin())
+		return -EPERM;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	s = strim(kbuf);
+
+	if (!strcmp(s, "minimum"))
+		new_mode = PRESSURE_MODE_MINIMUM;
+	else if (!strcmp(s, "targeted"))
+		new_mode = PRESSURE_MODE_TARGETED;
+	else if (!strcmp(s, "strict"))
+		new_mode = PRESSURE_MODE_STRICT;
+	else if (!strcmp(s, "mls"))
+		new_mode = PRESSURE_MODE_MLS;
+	else
+		return -EINVAL;
+
+	WRITE_ONCE(pressure_policy_mode, new_mode);
+	pressure_bump_policy_gen_if_not_txn();
+	pr_info("pressure: policy mode set to '%s' by pid=%d (%s)\n",
+		pressure_mode_str(new_mode), task_tgid_nr(current),
+		current->comm);
+	return count;
+}
+
+static const struct file_operations mode_fops = {
+	.read   = mode_read,
+	.write  = mode_write,
+	.llseek = default_llseek,
+};
+
+/*
+ * 15. stage ("boot_sealed" — monotonic seal for headless/cloud boot completion)
+ */
+static ssize_t stage_read(struct file *file, char __user *buf, size_t count,
+			  loff_t *ppos)
+{
+	char tmp[32];
+	int len = snprintf(tmp, sizeof(tmp), "%s\n",
+			   stage_to_str(READ_ONCE(pressure_stage)));
+
+	return simple_read_from_buffer(buf, count, ppos, tmp, len);
+}
+
+static ssize_t stage_write(struct file *file, const char __user *buf,
+			   size_t count, loff_t *ppos)
+{
+	char kbuf[32], *s;
+
+	if (!caller_is_local_admin() && !caller_is_authd())
+		return -EPERM;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	s = strim(kbuf);
+
+	if (!strcmp(s, "boot_sealed") || !strcmp(s, "BOOT_SEALED")) {
+		if (READ_ONCE(pressure_stage) != PRESSURE_STAGE_POSTLOGIN)
+			WRITE_ONCE(pressure_stage, PRESSURE_STAGE_BOOT_SEALED);
+		pressure_bump_policy_gen_if_not_txn();
+		pr_info("pressure: boot stage sealed (BOOT_SEALED) by pid=%d (%s)\n",
+			task_tgid_nr(current), current->comm);
+		return count;
+	}
+	return -EINVAL;
+}
+
+static const struct file_operations stage_fops = {
+	.read   = stage_read,
+	.write  = stage_write,
+	.llseek = default_llseek,
+};
+
+/*
+ * 16. transitions ("flush" or
+ *     "<from_subj> <exe_obj> <to_subj> <acct_type> <fd_mode> <set_mls> <mls_lvl> <mls_cats_hex>")
+ */
+static int transitions_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, pressure_format_transitions, NULL);
+}
+
+static ssize_t transitions_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	char kbuf[256], from_s[32], exe_s[32], to_s[32];
+	unsigned int acct_t = PRESSURE_ACCT_DAEMON, fd_m = PRESSURE_TRANS_FD_CRYPTO;
+	unsigned int set_mls = 0, mls_lvl = 0;
+	unsigned long long mls_cats = 0;
+	char *trimmed;
+	int ret;
+
+	if (!caller_is_local_admin())
+		return -EPERM;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	trimmed = strim(kbuf);
+
+	if (!strcmp(trimmed, "flush")) {
+		pressure_flush_transition_rules();
+		return count;
+	}
+
+	if (sscanf(trimmed, "%31s %31s %31s %u %u %u %u %llx",
+		   from_s, exe_s, to_s, &acct_t, &fd_m,
+		   &set_mls, &mls_lvl, &mls_cats) != 8)
+		return -EINVAL;
+	if (mls_lvl > 0xffffU)
+		return -EINVAL;
+
+	ret = pressure_add_transition_rule(from_s, exe_s, to_s,
+					   (u8)acct_t, (u8)fd_m,
+					   set_mls != 0, (u16)mls_lvl,
+					   (u64)mls_cats);
+	return ret < 0 ? ret : (ssize_t)count;
+}
+
+static const struct file_operations transitions_fops = {
+	.open    = transitions_open,
+	.read    = seq_read,
+	.write   = transitions_write,
+	.llseek  = seq_lseek,
+	.release = single_release,
+};
+
+/*
+ * 17. boot_manifest ("flush", "mode <off|record|enforce>", or
+ *     "allow <exe_lbl> <target_lbl> <ev_hex>")
+ */
+static int boot_manifest_open(struct inode *inode, struct file *file)
+{
+	if (!caller_is_local_admin() && !caller_is_authd())
+		return -EPERM;
+	return single_open(file, pressure_format_boot_manifest, NULL);
+}
+
+static ssize_t boot_manifest_write(struct file *file, const char __user *buf,
+				   size_t count, loff_t *ppos)
+{
+	char kbuf[256], mode_s[24], exe_s[32], tgt_s[64];
+	unsigned int ev_mask;
+	char *trimmed;
+	int ret;
+
+	if (!caller_is_local_admin())
+		return -EPERM;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	trimmed = strim(kbuf);
+
+	if (!strcmp(trimmed, "flush")) {
+		pressure_boot_manifest_flush();
+		return count;
+	}
+	if (sscanf(trimmed, "mode %23s", mode_s) == 1) {
+		int m;
+
+		if (!strcmp(mode_s, "off"))
+			m = PRESSURE_BOOT_MANIFEST_OFF;
+		else if (!strcmp(mode_s, "record"))
+			m = PRESSURE_BOOT_MANIFEST_RECORD;
+		else if (!strcmp(mode_s, "enforce"))
+			m = PRESSURE_BOOT_MANIFEST_ENFORCE;
+		else
+			return -EINVAL;
+		ret = pressure_boot_manifest_set_mode(m);
+		return ret < 0 ? ret : (ssize_t)count;
+	}
+	if (sscanf(trimmed, "allow %31s %63s %x", exe_s, tgt_s, &ev_mask) == 3) {
+		ret = pressure_boot_manifest_add_rule(exe_s, tgt_s, ev_mask);
+		return ret < 0 ? ret : (ssize_t)count;
+	}
+	return -EINVAL;
+}
+
+static const struct file_operations boot_manifest_fops = {
+	.open    = boot_manifest_open,
+	.read    = seq_read,
+	.write   = boot_manifest_write,
+	.llseek  = seq_lseek,
+	.release = single_release,
+};
+
 int __init pressure_securityfs_init(void)
 {
 	struct dentry *dir;
@@ -678,8 +1043,12 @@ int __init pressure_securityfs_init(void)
 		return PTR_ERR(dir);
 
 	securityfs_create_file("status", 0444, dir, NULL, &status_fops);
+#ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
 	securityfs_create_file("session", 0400, dir, NULL, &session_fops);
+#endif
 	securityfs_create_file("enforce", 0644, dir, NULL, &enforce_fops);
+	securityfs_create_file("mode", 0644, dir, NULL, &mode_fops);
+	securityfs_create_file("stage", 0644, dir, NULL, &stage_fops);
 	securityfs_create_file("authd_register", 0200, dir, NULL, &authd_reg_fops);
 	securityfs_create_file("users", 0600, dir, NULL, &users_fops);
 	securityfs_create_file("auth_grant", 0200, dir, NULL, &auth_grant_fops);
@@ -687,6 +1056,8 @@ int __init pressure_securityfs_init(void)
 	securityfs_create_file("label_path", 0200, dir, NULL, &label_path_fops);
 	securityfs_create_file("devices", 0644, dir, NULL, &devices_fops);
 	securityfs_create_file("policy", 0600, dir, NULL, &policy_fops);
+	securityfs_create_file("transitions", 0600, dir, NULL, &transitions_fops);
+	securityfs_create_file("boot_manifest", 0600, dir, NULL, &boot_manifest_fops);
 	securityfs_create_file("sfw_rules", 0600, dir, NULL, &sfw_fops);
 	securityfs_create_file("unix_rules", 0600, dir, NULL, &unix_rules_fops);
 	securityfs_create_file("audit", 0400, dir, NULL, &audit_fops);

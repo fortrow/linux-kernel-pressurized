@@ -5,6 +5,7 @@ KDIR       := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 BUILD_DIR  ?= $(KDIR)/build
 CCACHE_DIR ?= $(KDIR)/.ccache
 JOBS       ?= $(shell nproc)
+PRESSURE_PROFILE ?= server
 
 export CCACHE_DIR
 
@@ -27,7 +28,8 @@ config:
 	@mkdir -p "$(BUILD_DIR)" "$(CCACHE_DIR)"
 	$(MAKE) -C "$(KDIR)" O="$(BUILD_DIR)" x86_64_defconfig kvm_guest.config
 	cd "$(KDIR)" && ./scripts/kconfig/merge_config.sh -m -O "$(BUILD_DIR)" \
-		"$(BUILD_DIR)/.config" "$(KDIR)/dev/kernel.config.fragment"
+		"$(BUILD_DIR)/.config" "$(KDIR)/dev/kernel.config.fragment" \
+		$(if $(filter desktop,$(PRESSURE_PROFILE)),"$(KDIR)/configs/pressure-desktop.config.fragment",)
 	$(MAKE) -C "$(KDIR)" O="$(BUILD_DIR)" olddefconfig
 
 $(BUILD_DIR)/.config:

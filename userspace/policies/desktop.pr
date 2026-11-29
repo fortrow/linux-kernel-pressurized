@@ -1,0 +1,45 @@
+# Pressure + sfw Declarative Policy Profile: TrimOS Interactive Desktop
+# Requires kernel built with CONFIG_SECURITY_PRESSURE_DESKTOP=y and userspace built with PRESSURE_PROFILE=desktop
+# Validate with: sure check desktop.pr
+
+define $WAN_IF = eth0;
+
+set mode targeted;
+include "interpreters.pr";
+
+device /dev/tty1 label dev:console_tty1 class seat_tty origin local max_sessions 1 optional;
+device /dev/tty2 label dev:seat_tty class seat_tty origin local max_sessions 1 optional;
+netdev lo label dev:net_lo class net_lo origin local;
+netdev $WAN_IF label dev:net_wan class net_ext origin remote optional;
+
+# Select conventional POSIX descriptor numbering & local JIT for verified physical tty1 desktop logins
+allow subject subj:user_desktop object obj:posix_fd_abi device dev:console_tty1 events { login } max_prov auth_local;
+allow subject subj:user_desktop object obj:posix_fd_abi events { posix_fd } max_prov auth_local;
+allow subject subj:user_desktop object * events { anon_jit } max_prov auth_local;
+
+unix_socket flush;
+unix_socket allow subject subj:boot type any ops { create, socketpair, bind, connect, send, recv, pass_fd } endpoint /run/systemd/* peer * max_prov auth_local;
+unix_socket allow subject subj:boot type any ops { create, socketpair, send, recv } endpoint pair:subj:boot peer subj:boot max_prov auth_local;
+unix_socket allow subject subj:user_desktop type any ops { create, socketpair, send, recv, pass_fd } endpoint pair:subj:user_desktop peer subj:user_desktop max_prov auth_local;
+unix_socket allow subject subj:rt_* type any ops { create, socketpair, send, recv } endpoint pair:subj:rt_* peer subj:rt_* max_prov remote;
+unix_socket allow subject subj:boot type stream ops { create, connect, send, recv } endpoint /run/pressure/authd.sock peer subj:pressure_authd max_prov auth_local;
+unix_socket allow subject subj:boot type stream ops { create, connect, send, recv } endpoint /run/pressure/sfw/mux.sock peer subj:sfw_worker max_prov auth_local;
+unix_socket allow subject subj:pressure_authd type stream ops { create, bind, send, recv } endpoint /run/pressure/authd.sock peer * max_prov auth_local;
+unix_socket allow subject subj:user_desktop type stream ops { create, connect, send, recv } endpoint /run/pressure/sfw/mux.sock peer subj:sfw_worker max_prov auth_local;
+
+sfw_socket flush;
+sfw_socket allow any uid * dst 127.0.0.0/8 ports * dev dev:net_lo max_prov auth_local;
+sfw_socket allow any uid * dst ::1/128 ports * dev dev:net_lo max_prov auth_local;
+sfw_socket allow connect uid * dst 0.0.0.0/0 ports 443 dev * max_prov auth_local;
+sfw_socket allow connect uid * dst ::/0 ports 443 dev * max_prov auth_local;
+sfw_socket allow send uid * dst 0.0.0.0/0 ports 53 dev * max_prov auth_local;
+sfw_socket allow recv uid * dst 0.0.0.0/0 ports 53 dev * max_prov auth_local;
+
+sfw_chain flush;
+sfw_nat flush;
+sfw_chain policy input drop;
+sfw_chain policy forward drop;
+sfw_chain policy output accept;
+sfw_chain allow input proto all in * out * src * dst * state established;
+
+set enforce on;

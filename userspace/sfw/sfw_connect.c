@@ -127,45 +127,62 @@ static int resolve_target(const char *host, struct in_addr *address)
 
 static int relay(int upstream)
 {
-	char buffer[4096];
-	struct pollfd client = { .fd = STDIN_FILENO, .events = POLLIN };
+	char buffer[16384];
+	struct pollfd pfds[2] = {
+		{ .fd = STDIN_FILENO, .events = POLLIN },
+		{ .fd = upstream,     .events = POLLIN },
+	};
 	bool from_client = true, from_upstream = true;
 
 	alarm(60);
 	while (from_client || from_upstream) {
-		int upstream_events = from_upstream ? pg_poll_events(upstream) : 0;
+		pfds[0].fd = from_client ? STDIN_FILENO : -1;
+		pfds[1].fd = from_upstream ? upstream : -1;
+		pfds[0].revents = 0;
+		pfds[1].revents = 0;
 
-		if (upstream_events < 0 || (upstream_events & POLLERR))
-			return -1;
-		if (from_upstream && (upstream_events & (POLLIN | POLLHUP))) {
-			ssize_t count = pg_recv(upstream, buffer, sizeof(buffer), SFW_FLAG_NONBLOCK);
-
-			if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
-				return -1;
-			if (count > 0 && write_client(buffer, (size_t)count) < 0)
-				return -1;
-			if (count > 0)
-				alarm(60);
-			if (count == 0) {
-				from_upstream = false;
-				shutdown(STDOUT_FILENO, SHUT_WR);
-			}
-		}
-		if (poll(&client, 1, 50) < 0) {
+		if (poll(pfds, 2, -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			return -1;
 		}
-		if (client.revents & (POLLERR | POLLNVAL))
+		if ((pfds[0].revents & (POLLERR | POLLNVAL)) ||
+		    (pfds[1].revents & (POLLERR | POLLNVAL)))
 			return -1;
-		if (from_client && (client.revents & (POLLIN | POLLHUP))) {
+
+		if (from_upstream && (pfds[1].revents & (POLLIN | POLLHUP))) {
+			ssize_t count = recv(upstream, buffer, sizeof(buffer), 0);
+
+			if (count < 0) {
+				if (errno == EINTR || errno == EAGAIN)
+					goto check_client;
+				return -1;
+			}
+			if (count > 0) {
+				if (write_client(buffer, (size_t)count) < 0)
+					return -1;
+				alarm(60);
+			} else {
+				from_upstream = false;
+				shutdown(STDOUT_FILENO, SHUT_WR);
+			}
+		}
+
+check_client:
+		if (from_client && (pfds[0].revents & (POLLIN | POLLHUP))) {
 			ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
 
-			if (count < 0 && errno != EINTR)
+			if (count < 0) {
+				if (errno == EINTR)
+					continue;
 				return -1;
+			}
 			for (ssize_t sent = 0; sent < count;) {
-				ssize_t written = pg_send(upstream, buffer + sent, (size_t)(count - sent));
-
+				ssize_t written = send(upstream, buffer + sent,
+						       (size_t)(count - sent),
+						       MSG_NOSIGNAL);
+				if (written < 0 && errno == EINTR)
+					continue;
 				if (written <= 0)
 					return -1;
 				sent += written;
@@ -173,8 +190,7 @@ static int relay(int upstream)
 			}
 			if (count == 0) {
 				from_client = false;
-				client.fd = -1;
-				if (pg_shutdown(upstream, SHUT_WR) < 0)
+				if (shutdown(upstream, SHUT_WR) < 0)
 					return -1;
 			}
 		}
@@ -202,13 +218,17 @@ static int handle_client(char **hosts)
 
 allowed:
 	if (resolve_target(host, &remote.sin_addr) == 0) {
-		upstream = pg_socket(AF_INET, SOCK_STREAM, 0);
+		upstream = pg_socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 		if (upstream >= 0) {
-			if (pg_connect(upstream, &remote, NULL) == 0) {
+			if (pg_connect_sa_flags(upstream,
+						(const struct sockaddr *)&remote,
+						sizeof(remote), NULL,
+						SFW_FLAG_STREAM_PIPE,
+						NULL) == 0) {
 				if (reply("HTTP/1.1 200 Connection Established\r\n\r\n") == 0 &&
 				    relay(upstream) == 0)
 					result = 0;
-				pg_close(upstream);
+				close(upstream);
 				return result;
 			}
 			pg_close(upstream);

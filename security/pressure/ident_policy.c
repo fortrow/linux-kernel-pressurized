@@ -22,7 +22,9 @@
 #include <linux/tty.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/jhash.h>
 #include <linux/sfw_pkt.h>
+#include <net/af_unix.h>
 #include <net/ipv6.h>
 #include <net/net_namespace.h>
 #include "pressure.h"
@@ -32,20 +34,66 @@ static sfw_pkt_hook_t __rcu g_sfw_pkt6_hook;
 
 static DEFINE_SPINLOCK(ident_lock);
 static DEFINE_HASHTABLE(user_table, 8);
+static DEFINE_HASHTABLE(subj_kpriv_table, 8);
 static DEFINE_HASHTABLE(dev_table, 8);
 static DEFINE_HASHTABLE(session_table, 8);
 static LIST_HEAD(ticket_list);
 
-static struct pressure_policy_rule policy_rules[PRESSURE_MAX_POLICY_RULES];
-static unsigned int policy_rule_count;
+struct pressure_subj_kpriv_entry {
+	struct hlist_node node;
+	uid_t pub_uid;
+	u64 kpriv_uid;
+	char label[32];
+};
 
-static struct sfw_firewall_rule sfw_rules[PRESSURE_MAX_SFW_RULES];
-static unsigned int sfw_rule_count;
+#define POLICY_EXACT_HT_BITS 10
+#define POLICY_EXACT_HT_SIZE (1U << POLICY_EXACT_HT_BITS)
+#define TRANS_EXE_HT_BITS    8
+#define TRANS_EXE_HT_SIZE    (1U << TRANS_EXE_HT_BITS)
 
-static struct pressure_unix_rule unix_rules[PRESSURE_MAX_UNIX_RULES];
-static unsigned int unix_rule_count;
+struct pressure_policy_node {
+	struct hlist_node exact_node;
+	struct list_head wild_node;
+	struct list_head order_node;
+	bool is_exact;
+	struct pressure_policy_rule r;
+};
 
-static atomic64_t g_policy_gen = ATOMIC64_INIT(0);
+struct pressure_trans_node {
+	struct hlist_node exe_node;
+	struct list_head order_node;
+	struct pressure_transition_rule r;
+};
+
+struct pressure_unix_node {
+	struct list_head order_node;
+	struct pressure_unix_rule r;
+};
+
+struct pressure_sfw_node {
+	struct list_head order_node;
+	struct sfw_firewall_rule r;
+};
+
+struct pressure_policy_pack {
+	struct rcu_head rcu;
+	unsigned int policy_cnt;
+	unsigned int trans_cnt;
+	unsigned int unix_cnt;
+	unsigned int sfw_cnt;
+	struct hlist_head exact_ht[POLICY_EXACT_HT_SIZE];
+	struct list_head wild_list;
+	struct list_head policy_order;
+	struct hlist_head trans_ht[TRANS_EXE_HT_SIZE];
+	struct list_head trans_order;
+	struct list_head unix_order;
+	struct list_head sfw_order;
+};
+
+static struct pressure_policy_pack __rcu *g_active_pack;
+static struct pressure_policy_pack *g_staging_pack;
+
+static atomic64_t g_policy_gen = ATOMIC64_INIT(1);
 static DEFINE_MUTEX(txn_lock);
 static bool g_txn_active;
 static bool g_txn_prepared;
@@ -66,17 +114,259 @@ struct pressure_dev_snap_item {
 
 struct pressure_txn_snapshot {
 	int enforce_bak;
-	unsigned int policy_cnt;
-	struct pressure_policy_rule policy_bak[PRESSURE_MAX_POLICY_RULES];
-	unsigned int sfw_cnt;
-	struct sfw_firewall_rule sfw_bak[PRESSURE_MAX_SFW_RULES];
-	unsigned int unix_cnt;
-	struct pressure_unix_rule unix_bak[PRESSURE_MAX_UNIX_RULES];
+	int mode_bak;
 	unsigned int dev_cnt;
 	struct pressure_dev_snap_item dev_bak[PRESSURE_MAX_DEV_SNAP];
 };
 
 static struct pressure_txn_snapshot *g_txn_snap;
+
+static inline u32 hash_subj_obj(const char *subj, const char *obj)
+{
+	u32 h = jhash(subj, strlen(subj), 0x50525352U);
+
+	return jhash(obj, strlen(obj), h) & (POLICY_EXACT_HT_SIZE - 1U);
+}
+
+static inline u32 hash_exe_obj(const char *exe)
+{
+	return jhash(exe, strlen(exe), 0x54524e53U) & (TRANS_EXE_HT_SIZE - 1U);
+}
+
+static struct pressure_policy_pack *alloc_empty_pack(void)
+{
+	struct pressure_policy_pack *p;
+	unsigned int i;
+
+	p = kvzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return NULL;
+	for (i = 0; i < POLICY_EXACT_HT_SIZE; i++)
+		INIT_HLIST_HEAD(&p->exact_ht[i]);
+	for (i = 0; i < TRANS_EXE_HT_SIZE; i++)
+		INIT_HLIST_HEAD(&p->trans_ht[i]);
+	INIT_LIST_HEAD(&p->wild_list);
+	INIT_LIST_HEAD(&p->policy_order);
+	INIT_LIST_HEAD(&p->trans_order);
+	INIT_LIST_HEAD(&p->unix_order);
+	INIT_LIST_HEAD(&p->sfw_order);
+	return p;
+}
+
+static void clear_pack_policy(struct pressure_policy_pack *p)
+{
+	struct pressure_policy_node *n, *tmp;
+	unsigned int i;
+
+	list_for_each_entry_safe(n, tmp, &p->policy_order, order_node) {
+		list_del(&n->order_node);
+		kfree(n);
+	}
+	for (i = 0; i < POLICY_EXACT_HT_SIZE; i++)
+		INIT_HLIST_HEAD(&p->exact_ht[i]);
+	INIT_LIST_HEAD(&p->wild_list);
+	p->policy_cnt = 0;
+}
+
+static void clear_pack_trans(struct pressure_policy_pack *p)
+{
+	struct pressure_trans_node *n, *tmp;
+	unsigned int i;
+
+	list_for_each_entry_safe(n, tmp, &p->trans_order, order_node) {
+		list_del(&n->order_node);
+		kfree(n);
+	}
+	for (i = 0; i < TRANS_EXE_HT_SIZE; i++)
+		INIT_HLIST_HEAD(&p->trans_ht[i]);
+	p->trans_cnt = 0;
+}
+
+static void clear_pack_unix(struct pressure_policy_pack *p)
+{
+	struct pressure_unix_node *n, *tmp;
+
+	list_for_each_entry_safe(n, tmp, &p->unix_order, order_node) {
+		list_del(&n->order_node);
+		kfree(n);
+	}
+	p->unix_cnt = 0;
+}
+
+static void clear_pack_sfw(struct pressure_policy_pack *p)
+{
+	struct pressure_sfw_node *n, *tmp;
+
+	list_for_each_entry_safe(n, tmp, &p->sfw_order, order_node) {
+		list_del(&n->order_node);
+		kfree(n);
+	}
+	p->sfw_cnt = 0;
+}
+
+static void free_pack_direct(struct pressure_policy_pack *p)
+{
+	if (!p)
+		return;
+	clear_pack_policy(p);
+	clear_pack_trans(p);
+	clear_pack_unix(p);
+	clear_pack_sfw(p);
+	kvfree(p);
+}
+
+static void free_pack_rcu(struct rcu_head *rcu)
+{
+	struct pressure_policy_pack *p =
+		container_of(rcu, struct pressure_policy_pack, rcu);
+
+	free_pack_direct(p);
+}
+
+static int pack_append_policy_rule(struct pressure_policy_pack *p,
+				   const struct pressure_policy_rule *r)
+{
+	struct pressure_policy_node *n;
+
+	if (p->policy_cnt >= PRESSURE_MAX_POLICY_RULES)
+		return -ENOSPC;
+	n = kzalloc(sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -ENOMEM;
+	n->r = *r;
+	n->r.seq = p->policy_cnt++;
+	n->is_exact = !strchr(n->r.subj_label, '*') &&
+		      !strchr(n->r.obj_label, '*');
+	if (n->is_exact) {
+		u32 b = hash_subj_obj(n->r.subj_label, n->r.obj_label);
+
+		hlist_add_head(&n->exact_node, &p->exact_ht[b]);
+	} else {
+		list_add_tail(&n->wild_node, &p->wild_list);
+	}
+	list_add_tail(&n->order_node, &p->policy_order);
+	return 0;
+}
+
+static int pack_append_trans_rule(struct pressure_policy_pack *p,
+				  const struct pressure_transition_rule *r)
+{
+	struct pressure_trans_node *n;
+	u32 b;
+
+	if (p->trans_cnt >= PRESSURE_MAX_TRANS_RULES)
+		return -ENOSPC;
+	n = kzalloc(sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -ENOMEM;
+	n->r = *r;
+	p->trans_cnt++;
+	b = hash_exe_obj(n->r.exe_obj);
+	hlist_add_head(&n->exe_node, &p->trans_ht[b]);
+	list_add_tail(&n->order_node, &p->trans_order);
+	return 0;
+}
+
+static int pack_append_unix_rule(struct pressure_policy_pack *p,
+				 const struct pressure_unix_rule *r)
+{
+	struct pressure_unix_node *n;
+
+	if (p->unix_cnt >= PRESSURE_MAX_UNIX_RULES)
+		return -ENOSPC;
+	n = kzalloc(sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -ENOMEM;
+	n->r = *r;
+	p->unix_cnt++;
+	list_add_tail(&n->order_node, &p->unix_order);
+	return 0;
+}
+
+static int pack_append_sfw_rule(struct pressure_policy_pack *p,
+				const struct sfw_firewall_rule *r)
+{
+	struct pressure_sfw_node *n;
+
+	if (p->sfw_cnt >= PRESSURE_MAX_SFW_RULES)
+		return -ENOSPC;
+	n = kzalloc(sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -ENOMEM;
+	n->r = *r;
+	p->sfw_cnt++;
+	list_add_tail(&n->order_node, &p->sfw_order);
+	return 0;
+}
+
+static struct pressure_policy_pack *clone_pack_locked(
+	const struct pressure_policy_pack *src)
+{
+	struct pressure_policy_pack *dst = alloc_empty_pack();
+	const struct pressure_policy_node *pn;
+	const struct pressure_trans_node *tn;
+	const struct pressure_unix_node *un;
+	const struct pressure_sfw_node *sn;
+
+	if (!dst)
+		return NULL;
+	if (!src)
+		return dst;
+
+	list_for_each_entry(pn, &src->policy_order, order_node) {
+		if (pack_append_policy_rule(dst, &pn->r) < 0)
+			goto fail;
+	}
+	list_for_each_entry(tn, &src->trans_order, order_node) {
+		if (pack_append_trans_rule(dst, &tn->r) < 0)
+			goto fail;
+	}
+	list_for_each_entry(un, &src->unix_order, order_node) {
+		if (pack_append_unix_rule(dst, &un->r) < 0)
+			goto fail;
+	}
+	list_for_each_entry(sn, &src->sfw_order, order_node) {
+		if (pack_append_sfw_rule(dst, &sn->r) < 0)
+			goto fail;
+	}
+	return dst;
+
+fail:
+	free_pack_direct(dst);
+	return NULL;
+}
+
+static struct pressure_policy_pack *begin_pack_edit_locked(void)
+{
+	struct pressure_policy_pack *cur;
+
+	lockdep_assert_held(&txn_lock);
+	if (g_txn_active)
+		return g_staging_pack;
+	cur = rcu_dereference_protected(g_active_pack,
+					lockdep_is_held(&txn_lock));
+	return clone_pack_locked(cur);
+}
+
+static void finish_pack_edit_locked(struct pressure_policy_pack *edited,
+				    int err)
+{
+	struct pressure_policy_pack *old;
+
+	lockdep_assert_held(&txn_lock);
+	if (g_txn_active)
+		return;
+	if (err < 0) {
+		free_pack_direct(edited);
+		return;
+	}
+	old = rcu_dereference_protected(g_active_pack,
+					lockdep_is_held(&txn_lock));
+	rcu_assign_pointer(g_active_pack, edited);
+	atomic64_inc(&g_policy_gen);
+	if (old)
+		call_rcu(&old->rcu, free_pack_rcu);
+}
 
 static u64 local_seat_kpriv_id;
 struct task_struct *pressure_sfw_kthread;
@@ -339,7 +629,6 @@ int pressure_register_user(uid_t pub_uid, gid_t pub_gid, u8 acct_type,
 	u->pub_uid = pub_uid;
 	u->pub_gid = pub_gid;
 	u->kpriv_uid = gen_secret_id();
-	u->kpriv_gid = gen_secret_id();
 	u->account_type = acct_type;
 	strscpy(u->label, (label && label[0]) ? label : "subj:user",
 		sizeof(u->label));
@@ -349,8 +638,7 @@ int pressure_register_user(uid_t pub_uid, gid_t pub_gid, u8 acct_type,
 }
 
 bool pressure_lookup_user_kpriv(uid_t pub_uid, u64 *kpriv_uid_out,
-				u64 *kpriv_gid_out, u8 *acct_type_out,
-				char *label_out)
+				u8 *acct_type_out, char *label_out)
 {
 	struct pressure_user_entry *u;
 	unsigned long flags;
@@ -361,8 +649,6 @@ bool pressure_lookup_user_kpriv(uid_t pub_uid, u64 *kpriv_uid_out,
 		if (u->pub_uid == pub_uid) {
 			if (kpriv_uid_out)
 				*kpriv_uid_out = u->kpriv_uid;
-			if (kpriv_gid_out)
-				*kpriv_gid_out = u->kpriv_gid;
 			if (acct_type_out)
 				*acct_type_out = u->account_type;
 			if (label_out)
@@ -373,6 +659,49 @@ bool pressure_lookup_user_kpriv(uid_t pub_uid, u64 *kpriv_uid_out,
 	}
 	spin_unlock_irqrestore(&ident_lock, flags);
 	return found;
+}
+
+u64 pressure_get_or_mint_subj_kpriv(uid_t pub_uid, gid_t pub_gid, u8 acct_type,
+				    const char *label)
+{
+	struct pressure_user_entry *u;
+	struct pressure_subj_kpriv_entry *se;
+	unsigned long flags;
+	const char *lbl = (label && label[0]) ? label : "subj:daemon";
+	u32 h;
+	u64 kpriv;
+
+	(void)pub_gid;
+	(void)acct_type;
+	h = jhash(lbl, strlen(lbl), pub_uid);
+
+	spin_lock_irqsave(&ident_lock, flags);
+	if (pub_uid != 0) {
+		hash_for_each_possible(user_table, u, node, pub_uid) {
+			if (u->pub_uid == pub_uid && !strcmp(u->label, lbl)) {
+				kpriv = u->kpriv_uid;
+				spin_unlock_irqrestore(&ident_lock, flags);
+				return kpriv;
+			}
+		}
+	}
+	hash_for_each_possible(subj_kpriv_table, se, node, h) {
+		if (se->pub_uid == pub_uid && !strcmp(se->label, lbl)) {
+			kpriv = se->kpriv_uid;
+			spin_unlock_irqrestore(&ident_lock, flags);
+			return kpriv;
+		}
+	}
+	kpriv = gen_secret_id();
+	se = kzalloc(sizeof(*se), GFP_ATOMIC);
+	if (se) {
+		se->pub_uid = pub_uid;
+		se->kpriv_uid = kpriv;
+		strscpy(se->label, lbl, sizeof(se->label));
+		hash_add(subj_kpriv_table, &se->node, h);
+	}
+	spin_unlock_irqrestore(&ident_lock, flags);
+	return kpriv;
 }
 
 static dev_t task_real_ctty_dev(struct task_struct *tsk, pid_t *sid_out)
@@ -436,7 +765,6 @@ int pressure_issue_uid_ticket(pid_t target_pid, uid_t pub_uid, u8 provenance,
 	struct task_struct *target_tsk = NULL;
 	unsigned long flags;
 	u64 sess_priv = gen_secret_id();
-	u64 sess_pub = gen_secret_id();
 	u64 bound_dev_priv = 0;
 	u64 seat_priv = 0;
 	dev_t real_ctty = 0;
@@ -590,8 +918,6 @@ int pressure_issue_uid_ticket(pid_t target_pid, uid_t pub_uid, u8 provenance,
 	tk->bound_ctty_dev = (u->account_type == PRESSURE_ACCT_HUMAN) ? real_ctty : 0;
 	tk->pub_uid = pub_uid;
 	tk->kpriv_uid = u->kpriv_uid;
-	tk->kpriv_gid = u->kpriv_gid;
-	tk->session_pub_id = sess_pub;
 	tk->session_priv_id = sess_priv;
 	tk->seat_kpriv_id = seat_priv;
 	tk->bound_dev_kpriv_id = bound_dev_priv;
@@ -786,9 +1112,14 @@ static bool verified_session_dev(struct task_struct *tsk,
 			MAJOR(cur_ctty) >= UNIX98_PTY_SLAVE_MAJOR &&
 			MAJOR(cur_ctty) < UNIX98_PTY_SLAVE_MAJOR + UNIX98_PTY_MAJOR_COUNT &&
 			cur_sid && cur_sid != cb->bound_sid;
+#ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
 	detached = unix_ipc && MAJOR(cb->bound_ctty_dev) == 4 &&
 		   MINOR(cb->bound_ctty_dev) == 1 && !cur_ctty &&
 		   cur_sid && cur_sid != cb->bound_sid;
+#else
+	(void)unix_ipc;
+	detached = false;
+#endif
 	if (!delegated_pty && !detached &&
 	    (!cur_ctty || cur_ctty != cb->bound_ctty_dev ||
 	     cur_sid != cb->bound_sid))
@@ -855,11 +1186,13 @@ void pressure_get_unix_session_dev(const struct cred *cred, char *out, size_t sz
 	verified_session_dev(current, cred, out, sz, true, false);
 }
 
+#ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
 bool pressure_get_proxy_session_dev(const struct cred *cred, char *out,
 				    size_t sz, bool established)
 {
 	return verified_session_dev(current, cred, out, sz, true, established);
 }
+#endif
 
 static bool label_match(const char *rule_lbl, const char *actual)
 {
@@ -878,9 +1211,7 @@ static bool label_match(const char *rule_lbl, const char *actual)
 int pressure_add_policy_rule(u32 action, const char *subj, const char *obj,
 			     const char *dev, u32 ev_mask, u8 max_prov)
 {
-	unsigned long flags;
-	struct pressure_policy_rule *r;
-
+#ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
 	if ((ev_mask & (PEV_LOCAL_PROXY | PEV_PROC_SELF_FD | PEV_LOCAL_CALLBACK |
 			PEV_LOCAL_CALLBACK_RELAY)) &&
 	    ((ev_mask != PEV_LOCAL_PROXY && ev_mask != PEV_PROC_SELF_FD &&
@@ -890,139 +1221,323 @@ int pressure_add_policy_rule(u32 action, const char *subj, const char *obj,
 	     strncmp(obj, "obj:", 4) || !obj[4] || strchr(obj, '*') ||
 	     (strcmp(dev, "dev:console_tty1") && strcmp(dev, "dev:tty1_helper"))))
 		return -EINVAL;
+#else
+	if ((ev_mask & (PEV_LOCAL_PROXY | PEV_PROC_SELF_FD | PEV_LOCAL_CALLBACK |
+			PEV_LOCAL_CALLBACK_RELAY | PEV_USERNS | PEV_USERNS_NESTED)) ||
+	    (obj && strcmp(obj, "obj:posix_fd_abi") == 0 && !(ev_mask & PEV_POSIX_FD)) ||
+	    (dev && strcmp(dev, "dev:tty1_helper") == 0))
+		return -EINVAL;
+#endif
 
-	spin_lock_irqsave(&ident_lock, flags);
-	if (policy_rule_count >= PRESSURE_MAX_POLICY_RULES) {
-		spin_unlock_irqrestore(&ident_lock, flags);
-		return -ENOSPC;
+	mutex_lock(&txn_lock);
+	{
+		struct pressure_policy_pack *p = begin_pack_edit_locked();
+		struct pressure_policy_rule nr = {};
+		int err;
+
+		if (!p) {
+			mutex_unlock(&txn_lock);
+			return -ENOMEM;
+		}
+		nr.active = true;
+		nr.action = action;
+		strscpy(nr.subj_label, subj ? subj : "*", sizeof(nr.subj_label));
+		strscpy(nr.obj_label, obj ? obj : "*", sizeof(nr.obj_label));
+		strscpy(nr.dev_label, dev ? dev : "*", sizeof(nr.dev_label));
+		nr.event_mask = ev_mask ? ev_mask : PEV_ALL;
+		nr.max_provenance = max_prov;
+		err = pack_append_policy_rule(p, &nr);
+		finish_pack_edit_locked(p, err);
+		mutex_unlock(&txn_lock);
+		return err;
 	}
-	r = &policy_rules[policy_rule_count++];
-	r->active = true;
-	r->action = action;
-	strscpy(r->subj_label, subj ? subj : "*", sizeof(r->subj_label));
-	strscpy(r->obj_label, obj ? obj : "*", sizeof(r->obj_label));
-	strscpy(r->dev_label, dev ? dev : "*", sizeof(r->dev_label));
-	r->event_mask = ev_mask ? ev_mask : PEV_ALL;
-	r->max_provenance = max_prov;
-	spin_unlock_irqrestore(&ident_lock, flags);
-	return 0;
 }
 
 void pressure_flush_policy_rules(void)
 {
-	unsigned long flags;
+	struct pressure_policy_pack *p;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	policy_rule_count = 0;
-	spin_unlock_irqrestore(&ident_lock, flags);
+	mutex_lock(&txn_lock);
+	p = begin_pack_edit_locked();
+	if (p) {
+		clear_pack_policy(p);
+		finish_pack_edit_locked(p, 0);
+	}
+	mutex_unlock(&txn_lock);
+}
+
+static inline bool policy_rule_matches_cond(const struct pressure_policy_rule *r,
+					    const char *dev, u32 ev_bit, u8 prov,
+					    bool *out_decision)
+{
+	if (!r->active)
+		return false;
+	if (r->action == 0) {
+		if (!(r->event_mask & ev_bit))
+			return false;
+	} else {
+		if ((r->event_mask & ev_bit) != ev_bit)
+			return false;
+	}
+	if (!label_match(r->dev_label, dev))
+		return false;
+	if (r->action == 0) {
+		*out_decision = false;
+		return true;
+	}
+	if (prov <= r->max_provenance) {
+		*out_decision = true;
+		return true;
+	}
+	return false;
 }
 
 bool pressure_eval_policy_rule(const char *subj, const char *obj,
 			       const char *dev, u32 ev_bit, u8 prov,
 			       bool *matched)
 {
-	unsigned long flags;
-	unsigned int i;
+	const struct pressure_policy_pack *pack;
+	const struct pressure_policy_node *n;
+	const char *s = (subj && subj[0]) ? subj : "*";
+	const char *o = (obj && obj[0]) ? obj : "obj:unlabeled";
+	u32 best_seq = UINT_MAX;
 	bool decision = true;
+	u32 b;
 
 	*matched = false;
-	spin_lock_irqsave(&ident_lock, flags);
-	for (i = 0; i < policy_rule_count; i++) {
-		struct pressure_policy_rule *r = &policy_rules[i];
-		if (!r->active)
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (!pack) {
+		rcu_read_unlock();
+		return true;
+	}
+
+	/* 1. O(1) exact (subj, obj) hash bucket probe */
+	b = hash_subj_obj(s, o);
+	hlist_for_each_entry_rcu(n, &pack->exact_ht[b], exact_node) {
+		bool d;
+
+		if (n->r.seq >= best_seq)
 			continue;
-		if (r->action == 0) {
-			if (!(r->event_mask & ev_bit))
-				continue;
-		} else {
-			if ((r->event_mask & ev_bit) != ev_bit)
-				continue;
-		}
-		if (!label_match(r->subj_label, subj) ||
-		    !label_match(r->obj_label, obj) ||
-		    !label_match(r->dev_label, dev))
+		if (strcmp(n->r.subj_label, s) != 0 ||
+		    strcmp(n->r.obj_label, o) != 0)
 			continue;
-		if (r->action == 0) {
+		if (policy_rule_matches_cond(&n->r, dev, ev_bit, prov, &d)) {
+			best_seq = n->r.seq;
+			decision = d;
 			*matched = true;
-			decision = false;
+		}
+	}
+
+	/* 2. Ordered wildcard/prefix scan (stops early as soon as seq >= best_seq) */
+	list_for_each_entry(n, &pack->wild_list, wild_node) {
+		bool d;
+
+		if (n->r.seq >= best_seq)
 			break;
-		}
-		if (prov <= r->max_provenance) {
+		if (!label_match(n->r.subj_label, s) ||
+		    !label_match(n->r.obj_label, o))
+			continue;
+		if (policy_rule_matches_cond(&n->r, dev, ev_bit, prov, &d)) {
+			best_seq = n->r.seq;
+			decision = d;
 			*matched = true;
-			decision = true;
 			break;
 		}
 	}
-	spin_unlock_irqrestore(&ident_lock, flags);
+
+	rcu_read_unlock();
 	return decision;
 }
 
-/*
- * Descriptor numbering is part of the session ABI. Require an explicit,
- * exact login rule for a verified local human seat. Generic MAC grants
- * and wildcard rules cannot select this ABI.
- */
 bool pressure_posix_fd_allowed(const struct cred *cred)
 {
 	const struct pressure_cred_blob *cb = pressure_cred(cred);
-	char device[32];
-	unsigned long flags;
-	bool allowed = false;
-	unsigned int i;
+	bool matched = false;
 
-	if (!pressure_get_verified_session_dev(current, cred, device,
-					       sizeof(device)))
+	if (!cb)
 		return false;
-	if (!cb || cb->account_type != PRESSURE_ACCT_HUMAN)
+	if (cb->posix_fd_granted)
+		return true;
+	if (pressure_effective_prov(current, cred) == PRESSURE_PROV_REMOTE)
 		return false;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	for (i = 0; i < policy_rule_count; i++) {
-		const struct pressure_policy_rule *r = &policy_rules[i];
+	/* Policy-granted PEV_POSIX_FD for local interpreters & developer sessions */
+	if (pressure_eval_policy_rule(cb->label, "*", "*", PEV_POSIX_FD,
+				      PRESSURE_PROV_AUTH_LOCAL, &matched) &&
+	    matched)
+		return true;
 
-		if (!r->active || r->event_mask != PEV_LOGIN ||
-		    r->max_provenance != PRESSURE_PROV_AUTH_LOCAL ||
-		    strcmp(r->subj_label, cb->label) ||
-		    strcmp(r->obj_label, "obj:posix_fd_abi") ||
-		    strcmp(r->dev_label, device))
-			continue;
-		allowed = r->action != 0;
-		break;
+#ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
+	if (cb->account_type == PRESSURE_ACCT_HUMAN) {
+		char device[32];
+
+		if (pressure_get_verified_session_dev(current, cred, device,
+						      sizeof(device)))
+			return pressure_eval_exact_local_rule(
+				cb->label, "obj:posix_fd_abi", device,
+				PEV_LOGIN);
 	}
-	spin_unlock_irqrestore(&ident_lock, flags);
-	return allowed;
+#endif
+	return false;
 }
 
 bool pressure_eval_exact_local_rule(const char *subject, const char *object,
 			       const char *device, u32 event)
 {
-	unsigned long flags;
+	const struct pressure_policy_pack *pack;
+	const struct pressure_policy_node *n;
+	u32 best_seq = UINT_MAX;
 	bool allowed = false;
-	unsigned int i;
+	u32 b;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	for (i = 0; i < policy_rule_count; i++) {
-		const struct pressure_policy_rule *rule = &policy_rules[i];
+	if (!subject || !object || !device)
+		return false;
 
-		if (!rule->active || rule->event_mask != event ||
-		    rule->max_provenance != PRESSURE_PROV_AUTH_LOCAL ||
-		    strcmp(rule->subj_label, subject) ||
-		    strcmp(rule->obj_label, object) ||
-		    strcmp(rule->dev_label, device))
-			continue;
-		allowed = rule->action != 0;
-		break;
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (pack) {
+		b = hash_subj_obj(subject, object);
+		hlist_for_each_entry_rcu(n, &pack->exact_ht[b], exact_node) {
+			const struct pressure_policy_rule *rule = &n->r;
+
+			if (rule->seq >= best_seq)
+				continue;
+			if (!rule->active || rule->event_mask != event ||
+			    rule->max_provenance != PRESSURE_PROV_AUTH_LOCAL ||
+			    strcmp(rule->subj_label, subject) ||
+			    strcmp(rule->obj_label, object) ||
+			    strcmp(rule->dev_label, device))
+				continue;
+			best_seq = rule->seq;
+			allowed = rule->action != 0;
+		}
 	}
-	spin_unlock_irqrestore(&ident_lock, flags);
+	rcu_read_unlock();
 	return allowed;
+}
+
+int pressure_add_transition_rule(const char *from_subj, const char *exe_obj,
+				 const char *to_subj, u8 acct_type, u8 fd_mode,
+				 bool set_mls, u16 mls_level, u64 mls_cats)
+{
+	struct pressure_policy_pack *p;
+	struct pressure_transition_rule tr = {};
+	int err;
+
+	if (!from_subj || !exe_obj || !to_subj)
+		return -EINVAL;
+	if (strncmp(exe_obj, "obj:", 4) != 0 || !exe_obj[4] ||
+	    strchr(exe_obj, '*'))
+		return -EINVAL;
+	if (strncmp(to_subj, "subj:", 5) != 0 || !to_subj[5] ||
+	    strchr(to_subj, '*') ||
+	    !strcmp(to_subj, "subj:boot") ||
+	    !strcmp(to_subj, "subj:kernel") ||
+	    !strcmp(to_subj, "subj:pressure_authd") ||
+	    !strcmp(to_subj, "subj:sfw_worker"))
+		return -EINVAL;
+
+	tr.active = true;
+	tr.acct_type = acct_type;
+	tr.fd_mode = fd_mode;
+	tr.set_mls = set_mls;
+	tr.mls_level = mls_level;
+	tr.mls_cats = mls_cats;
+	strscpy(tr.from_subj, from_subj[0] ? from_subj : "*",
+		sizeof(tr.from_subj));
+	strscpy(tr.exe_obj, exe_obj, sizeof(tr.exe_obj));
+	strscpy(tr.to_subj, to_subj, sizeof(tr.to_subj));
+
+	mutex_lock(&txn_lock);
+	p = begin_pack_edit_locked();
+	if (!p) {
+		mutex_unlock(&txn_lock);
+		return -ENOMEM;
+	}
+	err = pack_append_trans_rule(p, &tr);
+	finish_pack_edit_locked(p, err);
+	mutex_unlock(&txn_lock);
+	return err;
+}
+
+void pressure_flush_transition_rules(void)
+{
+	struct pressure_policy_pack *p;
+
+	mutex_lock(&txn_lock);
+	p = begin_pack_edit_locked();
+	if (p) {
+		clear_pack_trans(p);
+		finish_pack_edit_locked(p, 0);
+	}
+	mutex_unlock(&txn_lock);
+}
+
+bool pressure_lookup_transition(const char *from_subj, const char *exe_obj,
+				struct pressure_transition_rule *out)
+{
+	const struct pressure_policy_pack *pack;
+	const struct pressure_trans_node *n, *best = NULL;
+	u32 b;
+
+	if (!from_subj || !exe_obj || !exe_obj[0])
+		return false;
+
+	b = hash_exe_obj(exe_obj);
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (pack) {
+		/* Prefer exact from_subj match over wildcard from_subj */
+		hlist_for_each_entry_rcu(n, &pack->trans_ht[b], exe_node) {
+			if (!n->r.active || strcmp(n->r.exe_obj, exe_obj) != 0)
+				continue;
+			if (strcmp(n->r.from_subj, from_subj) == 0) {
+				best = n;
+				break;
+			}
+			if (!best && label_match(n->r.from_subj, from_subj))
+				best = n;
+		}
+		if (best && out)
+			*out = best->r;
+	}
+	rcu_read_unlock();
+	return best != NULL;
+}
+
+int pressure_format_transitions(struct seq_file *m, void *v)
+{
+	const struct pressure_policy_pack *pack;
+	const struct pressure_trans_node *n;
+	unsigned int i = 0;
+
+	(void)v;
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (pack) {
+		list_for_each_entry(n, &pack->trans_order, order_node) {
+			const char *fstr =
+				(n->r.fd_mode == PRESSURE_TRANS_FD_CRYPTO) ? "crypto" :
+				(n->r.fd_mode == PRESSURE_TRANS_FD_POSIX) ? "posix" :
+				"inherit";
+			seq_printf(m, "idx=%u from=%s exe=%s to=%s type=%u fd=%s mls=s%u:0x%llx\n",
+				   i++, n->r.from_subj, n->r.exe_obj,
+				   n->r.to_subj, n->r.acct_type, fstr,
+				   n->r.mls_level, n->r.mls_cats);
+		}
+	}
+	rcu_read_unlock();
+	return 0;
 }
 
 int pressure_unix_add_rule(u32 action, const char *subj, u16 sock_type,
 			   u32 op_mask, const char *endpoint, const char *peer,
 			   const char *dev_lbl, u8 max_prov, const char *exe)
 {
-	unsigned long flags;
-	struct pressure_unix_rule *r;
+	struct pressure_policy_pack *p;
+	struct pressure_unix_rule ur = {};
+	int err;
 
 	if (sock_type != 0 && sock_type != SOCK_STREAM &&
 	    sock_type != SOCK_DGRAM && sock_type != SOCK_SEQPACKET)
@@ -1032,6 +1547,9 @@ int pressure_unix_add_rule(u32 action, const char *subj, u16 sock_type,
 		return -EINVAL;
 
 	if (!strcmp(dev_lbl, "dev:tty1_helper")) {
+#ifndef CONFIG_SECURITY_PRESSURE_DESKTOP
+		return -EINVAL;
+#else
 		u32 pair_ops = PUNIX_OP_SOCKETPAIR | PUNIX_OP_SEND | PUNIX_OP_RECV;
 		bool local_pair = op_mask && !(op_mask & ~pair_ops) &&
 				  !strncmp(endpoint, "pair:", 5) &&
@@ -1049,47 +1567,55 @@ int pressure_unix_add_rule(u32 action, const char *subj, u16 sock_type,
 		    (!local_pair && !chatgpt_adapter &&
 		     (op_mask != PUNIX_OP_CREATE || strcmp(endpoint, "-"))))
 			return -EINVAL;
+#endif
 	}
 
-	spin_lock_irqsave(&ident_lock, flags);
-	if (unix_rule_count >= PRESSURE_MAX_UNIX_RULES) {
-		spin_unlock_irqrestore(&ident_lock, flags);
-		return -ENOSPC;
+	ur.active = true;
+	ur.action = action ? 1U : 0U;
+	ur.sock_type = sock_type;
+	ur.op_mask = op_mask ? (op_mask & PUNIX_OP_ALL) : PUNIX_OP_ALL;
+	ur.max_provenance = max_prov;
+	strscpy(ur.exe_label, exe, sizeof(ur.exe_label));
+	strscpy(ur.subj_label, (subj && subj[0]) ? subj : "*",
+		sizeof(ur.subj_label));
+	strscpy(ur.endpoint, (endpoint && endpoint[0]) ? endpoint : "-",
+		sizeof(ur.endpoint));
+	strscpy(ur.peer_label, (peer && peer[0]) ? peer : "*",
+		sizeof(ur.peer_label));
+	strscpy(ur.dev_label, (dev_lbl && dev_lbl[0]) ? dev_lbl : "*",
+		sizeof(ur.dev_label));
+
+	mutex_lock(&txn_lock);
+	p = begin_pack_edit_locked();
+	if (!p) {
+		mutex_unlock(&txn_lock);
+		return -ENOMEM;
 	}
-	r = &unix_rules[unix_rule_count++];
-	r->active = true;
-	r->action = action ? 1U : 0U;
-	r->sock_type = sock_type;
-	r->op_mask = op_mask ? (op_mask & PUNIX_OP_ALL) : PUNIX_OP_ALL;
-	r->max_provenance = max_prov;
-	strscpy(r->exe_label, exe, sizeof(r->exe_label));
-	strscpy(r->subj_label, (subj && subj[0]) ? subj : "*",
-		sizeof(r->subj_label));
-	strscpy(r->endpoint, (endpoint && endpoint[0]) ? endpoint : "-",
-		sizeof(r->endpoint));
-	strscpy(r->peer_label, (peer && peer[0]) ? peer : "*",
-		sizeof(r->peer_label));
-	strscpy(r->dev_label, (dev_lbl && dev_lbl[0]) ? dev_lbl : "*",
-		sizeof(r->dev_label));
-	spin_unlock_irqrestore(&ident_lock, flags);
-	return 0;
+	err = pack_append_unix_rule(p, &ur);
+	finish_pack_edit_locked(p, err);
+	mutex_unlock(&txn_lock);
+	return err;
 }
 
 void pressure_unix_flush_rules(void)
 {
-	unsigned long flags;
+	struct pressure_policy_pack *p;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	unix_rule_count = 0;
-	spin_unlock_irqrestore(&ident_lock, flags);
+	mutex_lock(&txn_lock);
+	p = begin_pack_edit_locked();
+	if (p) {
+		clear_pack_unix(p);
+		finish_pack_edit_locked(p, 0);
+	}
+	mutex_unlock(&txn_lock);
 }
 
 bool pressure_unix_eval_rule(const char *subj, u16 sock_type, u32 op_bit,
 			     const char *endpoint, const char *peer,
 			     const char *dev_lbl, u8 prov, bool *matched)
 {
-	unsigned long flags;
-	unsigned int i;
+	const struct pressure_policy_pack *pack;
+	const struct pressure_unix_node *un;
 	bool decision = false, exe_checked = false;
 	struct file *executable = NULL;
 	const struct pressure_inode_blob *exe_inode = NULL;
@@ -1097,9 +1623,19 @@ bool pressure_unix_eval_rule(const char *subj, u16 sock_type, u32 op_bit,
 	if (matched)
 		*matched = false;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	for (i = 0; i < unix_rule_count; i++) {
-		struct pressure_unix_rule *r = &unix_rules[i];
+	if (endpoint && endpoint[0] &&
+	    pressure_boot_manifest_check(current_cred(), endpoint, op_bit) < 0)
+		return false;
+
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (!pack) {
+		rcu_read_unlock();
+		return false;
+	}
+
+	list_for_each_entry(un, &pack->unix_order, order_node) {
+		const struct pressure_unix_rule *r = &un->r;
 
 		if (!r->active)
 			continue;
@@ -1118,13 +1654,6 @@ bool pressure_unix_eval_rule(const char *subj, u16 sock_type, u32 op_bit,
 			continue;
 
 		if (op_bit == PUNIX_OP_CREATE) {
-			/*
-			 * Endpoint-specific deny rules do not block generic
-			 * socket() creation; only create-only/global denies do.
-			 * Any matching allow rule containing PUNIX_OP_CREATE
-			 * authorizes creation of that socket type while still
-			 * gating all endpoints separately.
-			 */
 			if (r->action == 0 &&
 			    strcmp(r->endpoint, "-") != 0 &&
 			    strcmp(r->endpoint, "*") != 0)
@@ -1136,11 +1665,6 @@ bool pressure_unix_eval_rule(const char *subj, u16 sock_type, u32 op_bit,
 			if (peer && !label_match(r->peer_label, peer))
 				continue;
 		} else {
-			/*
-			 * Endpoint & descriptor-transfer operations:
-			 * creation-only rules ("-") NEVER grant endpoint
-			 * access or descriptor receipt/inheritance!
-			 */
 			if (strcmp(r->endpoint, "-") == 0)
 				continue;
 			if (!label_match(r->endpoint, endpoint))
@@ -1175,7 +1699,7 @@ bool pressure_unix_eval_rule(const char *subj, u16 sock_type, u32 op_bit,
 			break;
 		}
 	}
-	spin_unlock_irqrestore(&ident_lock, flags);
+	rcu_read_unlock();
 	if (executable)
 		fput(executable);
 	return decision;
@@ -1184,16 +1708,14 @@ bool pressure_unix_eval_rule(const char *subj, u16 sock_type, u32 op_bit,
 void pressure_refresh_inode_xattr(struct dentry *dentry, struct inode *inode)
 {
 	struct pressure_inode_blob *ib = pressure_inode(inode);
-	struct pressure_xattr_disk xdisk;
+	struct pressure_xattr_disk_v2 xdisk = {};
 	ssize_t sz;
 
 	if (!ib || !inode)
 		return;
 
-	if (!ib->obj_priv_id) {
+	if (!ib->obj_pub_id)
 		ib->obj_pub_id = gen_secret_id();
-		ib->obj_priv_id = gen_secret_id();
-	}
 
 	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode)) {
 		struct pressure_dev_entry *d =
@@ -1203,7 +1725,6 @@ void pressure_refresh_inode_xattr(struct dentry *dentry, struct inode *inode)
 		ib->rdev = inode->i_rdev;
 		if (d) {
 			ib->obj_pub_id = d->dev_pub_id;
-			ib->obj_priv_id = d->dev_kpriv_id;
 			ib->dev_class = d->dev_class;
 			strscpy(ib->label, d->label, sizeof(ib->label));
 		}
@@ -1218,19 +1739,36 @@ void pressure_refresh_inode_xattr(struct dentry *dentry, struct inode *inode)
 	sz = __vfs_getxattr(dentry, inode, XATTR_NAME_PRESSURE, &xdisk,
 			    sizeof(xdisk));
 	ib->initialized = true;
-	if (sz == sizeof(xdisk) && xdisk.magic == PRESSURE_XATTR_MAGIC) {
+	if ((sz == sizeof(struct pressure_xattr_disk) &&
+	     xdisk.magic == PRESSURE_XATTR_MAGIC) ||
+	    (sz == sizeof(struct pressure_xattr_disk_v2) &&
+	     xdisk.magic == PRESSURE_XATTR_MAGIC_V2)) {
 		u64 owner_kpriv = 0;
 
-		ib->flags = xdisk.flags;
+		ib->flags = (ib->flags & ~PRESSURE_XATTR_FLAG_MASK) |
+			    (xdisk.flags & PRESSURE_XATTR_FLAG_MASK);
 		if (xdisk.file_pub_id)
 			ib->obj_pub_id = xdisk.file_pub_id;
 		ib->owner_pub_uid = xdisk.owner_pub_uid;
 		if (xdisk.owner_pub_uid &&
 		    pressure_lookup_user_kpriv(xdisk.owner_pub_uid,
-					       &owner_kpriv, NULL, NULL, NULL))
+					       &owner_kpriv, NULL, NULL))
 			ib->owner_kpriv_uid = owner_kpriv;
 		xdisk.label[sizeof(xdisk.label) - 1] = '\0';
 		strscpy(ib->label, xdisk.label, sizeof(ib->label));
+		ib->hash_verified = false;
+		if (sz == sizeof(struct pressure_xattr_disk_v2) &&
+		    xdisk.magic == PRESSURE_XATTR_MAGIC_V2) {
+			ib->mls_min_level = xdisk.mls_min_level;
+			ib->mls_max_level = xdisk.mls_max_level;
+			ib->mls_cats = xdisk.mls_cats;
+			memcpy(ib->expected_sha256, xdisk.sha256, 32);
+		} else {
+			ib->mls_min_level = 0;
+			ib->mls_max_level = 0;
+			ib->mls_cats = 0;
+			memset(ib->expected_sha256, 0, 32);
+		}
 		ib->initialized = true;
 	}
 }
@@ -1275,8 +1813,7 @@ int pressure_check_inode_access(const struct cred *cred, struct inode *inode,
 
 		if (!req_kpriv && ib->owner_pub_uid) {
 			if (pressure_lookup_user_kpriv(ib->owner_pub_uid,
-						       &req_kpriv, NULL, NULL,
-						       NULL))
+						       &req_kpriv, NULL, NULL))
 				ib->owner_kpriv_uid = req_kpriv;
 		}
 
@@ -1388,20 +1925,47 @@ int pressure_check_inode_access(const struct cred *cred, struct inode *inode,
 		return READ_ONCE(pressure_enforce) ? -EACCES : 0;
 	}
 
-	/* 5. General 6-tuple policy rules evaluated against live verified session/device */
-	if (ib->label[0] && strcmp(ib->label, "obj:unlabeled") != 0) {
+	/* 5. Boot Manifest, MLS Bell-LaPadula & 6-tuple Mode-Aware Policy Rules */
+	{
+		const char *olbl = ib->label[0] ? ib->label : "obj:unlabeled";
 		char caller_dev_lbl[32];
 		bool matched = false;
 		bool ok;
+		int mrc, pmode = READ_ONCE(pressure_policy_mode);
+
+		mrc = pressure_boot_manifest_check(cred, olbl, ev_bit);
+		if (mrc < 0)
+			return mrc;
+
+		mrc = pressure_check_mls_inode(cred, ib, ev_bit);
+		if (mrc < 0)
+			return mrc;
 
 		pressure_get_verified_session_dev(current, cred,
 						  caller_dev_lbl,
 						  sizeof(caller_dev_lbl));
-		ok = pressure_eval_policy_rule(cb->label, ib->label,
+		ok = pressure_eval_policy_rule(cb->label, olbl,
 					       caller_dev_lbl, ev_bit, prov,
 					       &matched);
-		if ((matched && !ok) || (!matched && (ib->flags & PRESSURE_FILE_PROTECTED))) {
-			pressure_record_object_denial(ev_bit, ib->label, cb->label,
+
+		/*
+		 * Mode enforcement semantics:
+		 * - minimum:  enforces explicit deny rules, PROTECTED files, and REMOTE containment
+		 * - targeted: confines daemons + explicit deny rules + PROTECTED files; local developers stay agile
+		 * - strict:   default-deny (!matched -> deny) for all confined subjects on non-pseudo files
+		 * - mls:      targeted/strict + mandatory Bell-LaPadula level/compartment dominance
+		 */
+		if ((matched && !ok) ||
+		    (!matched && (ib->flags & PRESSURE_FILE_PROTECTED)) ||
+		    (!matched && pmode == PRESSURE_MODE_STRICT &&
+		     cb->confined && cb->account_type != PRESSURE_ACCT_AUTHD &&
+		     !ib->is_device)) {
+			if (pmode == PRESSURE_MODE_MINIMUM &&
+			    prov != PRESSURE_PROV_REMOTE &&
+			    !(ib->flags & PRESSURE_FILE_PROTECTED) &&
+			    !(matched && !ok))
+				return 0;
+			pressure_record_object_denial(ev_bit, olbl, cb->label,
 						      caller_dev_lbl);
 			return READ_ONCE(pressure_enforce) ? -EACCES : 0;
 		}
@@ -1484,6 +2048,7 @@ u64 pressure_get_policy_gen(void)
 {
 	return (u64)atomic64_read(&g_policy_gen);
 }
+EXPORT_SYMBOL_GPL(pressure_get_policy_gen);
 
 void pressure_bump_policy_gen_if_not_txn(void)
 {
@@ -1498,15 +2063,7 @@ static void restore_txn_snapshot_locked(const struct pressure_txn_snapshot *snap
 	int bkt;
 
 	WRITE_ONCE(pressure_enforce, snap->enforce_bak);
-	policy_rule_count = snap->policy_cnt;
-	memcpy(policy_rules, snap->policy_bak,
-	       snap->policy_cnt * sizeof(policy_rules[0]));
-	sfw_rule_count = snap->sfw_cnt;
-	memcpy(sfw_rules, snap->sfw_bak,
-	       snap->sfw_cnt * sizeof(sfw_rules[0]));
-	unix_rule_count = snap->unix_cnt;
-	memcpy(unix_rules, snap->unix_bak,
-	       snap->unix_cnt * sizeof(unix_rules[0]));
+	WRITE_ONCE(pressure_policy_mode, snap->mode_bak);
 
 	hash_for_each(dev_table, bkt, d, node) {
 		for (i = 0; i < snap->dev_cnt; i++) {
@@ -1543,6 +2100,7 @@ static bool txn_owner_alive(pid_t pid)
 int pressure_txn_begin(void)
 {
 	struct pressure_txn_snapshot *snap;
+	struct pressure_policy_pack *cur, *stg;
 	struct pressure_dev_entry *d;
 	unsigned long flags;
 	int bkt;
@@ -1553,7 +2111,10 @@ int pressure_txn_begin(void)
 			mutex_unlock(&txn_lock);
 			return -EBUSY;
 		}
-		/* Previous loader crashed mid-txn: auto-rollback its uncommitted edits first */
+		if (g_staging_pack) {
+			free_pack_direct(g_staging_pack);
+			g_staging_pack = NULL;
+		}
 		if (g_txn_snap) {
 			spin_lock_irqsave(&ident_lock, flags);
 			restore_txn_snapshot_locked(g_txn_snap);
@@ -1570,18 +2131,18 @@ int pressure_txn_begin(void)
 		mutex_unlock(&txn_lock);
 		return -ENOMEM;
 	}
+	cur = rcu_dereference_protected(g_active_pack,
+					lockdep_is_held(&txn_lock));
+	stg = clone_pack_locked(cur);
+	if (!stg) {
+		kvfree(snap);
+		mutex_unlock(&txn_lock);
+		return -ENOMEM;
+	}
 
 	spin_lock_irqsave(&ident_lock, flags);
 	snap->enforce_bak = READ_ONCE(pressure_enforce);
-	snap->policy_cnt = policy_rule_count;
-	memcpy(snap->policy_bak, policy_rules,
-	       policy_rule_count * sizeof(policy_rules[0]));
-	snap->sfw_cnt = sfw_rule_count;
-	memcpy(snap->sfw_bak, sfw_rules,
-	       sfw_rule_count * sizeof(sfw_rules[0]));
-	snap->unix_cnt = unix_rule_count;
-	memcpy(snap->unix_bak, unix_rules,
-	       unix_rule_count * sizeof(unix_rules[0]));
+	snap->mode_bak = READ_ONCE(pressure_policy_mode);
 	hash_for_each(dev_table, bkt, d, node) {
 		if (snap->dev_cnt < PRESSURE_MAX_DEV_SNAP) {
 			struct pressure_dev_snap_item *it =
@@ -1597,6 +2158,7 @@ int pressure_txn_begin(void)
 		}
 	}
 	g_txn_snap = snap;
+	g_staging_pack = stg;
 	g_txn_prepared = false;
 	g_txn_owner_pid = task_tgid_nr(current);
 	WRITE_ONCE(g_txn_active, true);
@@ -1608,7 +2170,7 @@ int pressure_txn_begin(void)
 int pressure_txn_prepare(void)
 {
 	mutex_lock(&txn_lock);
-	if (!g_txn_active || !g_txn_snap) {
+	if (!g_txn_active || !g_txn_snap || !g_staging_pack) {
 		mutex_unlock(&txn_lock);
 		return -EINVAL;
 	}
@@ -1620,20 +2182,27 @@ int pressure_txn_prepare(void)
 int pressure_txn_commit(void)
 {
 	struct pressure_txn_snapshot *snap;
+	struct pressure_policy_pack *old;
 
 	mutex_lock(&txn_lock);
-	if (!g_txn_active || !g_txn_snap) {
+	if (!g_txn_active || !g_txn_snap || !g_staging_pack) {
 		mutex_unlock(&txn_lock);
 		return -EINVAL;
 	}
 	snap = g_txn_snap;
 	g_txn_snap = NULL;
+	old = rcu_dereference_protected(g_active_pack,
+					lockdep_is_held(&txn_lock));
+	rcu_assign_pointer(g_active_pack, g_staging_pack);
+	g_staging_pack = NULL;
 	g_txn_prepared = false;
 	g_txn_owner_pid = 0;
 	WRITE_ONCE(g_txn_active, false);
 	WRITE_ONCE(g_txn_degraded, false);
 	atomic64_inc(&g_policy_gen);
 	mutex_unlock(&txn_lock);
+	if (old)
+		call_rcu(&old->rcu, free_pack_rcu);
 	kvfree(snap);
 	return 0;
 }
@@ -1641,6 +2210,7 @@ int pressure_txn_commit(void)
 int pressure_txn_abort(void)
 {
 	struct pressure_txn_snapshot *snap;
+	struct pressure_policy_pack *stg;
 	unsigned long flags;
 
 	mutex_lock(&txn_lock);
@@ -1649,6 +2219,8 @@ int pressure_txn_abort(void)
 		return -EINVAL;
 	}
 	snap = g_txn_snap;
+	stg = g_staging_pack;
+	g_staging_pack = NULL;
 
 	spin_lock_irqsave(&ident_lock, flags);
 	restore_txn_snapshot_locked(snap);
@@ -1658,6 +2230,7 @@ int pressure_txn_abort(void)
 	WRITE_ONCE(g_txn_active, false);
 	spin_unlock_irqrestore(&ident_lock, flags);
 	mutex_unlock(&txn_lock);
+	free_pack_direct(stg);
 	kvfree(snap);
 	return 0;
 }
@@ -1667,25 +2240,32 @@ int pressure_txn_abort(void)
  */
 int pressure_sfw_add_rule(const struct sfw_firewall_rule *rule)
 {
-	unsigned long flags;
+	struct pressure_policy_pack *p;
+	int err;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	if (sfw_rule_count >= PRESSURE_MAX_SFW_RULES) {
-		spin_unlock_irqrestore(&ident_lock, flags);
-		return -ENOSPC;
+	mutex_lock(&txn_lock);
+	p = begin_pack_edit_locked();
+	if (!p) {
+		mutex_unlock(&txn_lock);
+		return -ENOMEM;
 	}
-	sfw_rules[sfw_rule_count++] = *rule;
-	spin_unlock_irqrestore(&ident_lock, flags);
-	return 0;
+	err = pack_append_sfw_rule(p, rule);
+	finish_pack_edit_locked(p, err);
+	mutex_unlock(&txn_lock);
+	return err;
 }
 
 void pressure_sfw_flush_rules(void)
 {
-	unsigned long flags;
+	struct pressure_policy_pack *p;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	sfw_rule_count = 0;
-	spin_unlock_irqrestore(&ident_lock, flags);
+	mutex_lock(&txn_lock);
+	p = begin_pack_edit_locked();
+	if (p) {
+		clear_pack_sfw(p);
+		finish_pack_edit_locked(p, 0);
+	}
+	mutex_unlock(&txn_lock);
 }
 
 int pressure_register_sfw_worker(struct task_struct *worker)
@@ -1767,14 +2347,94 @@ EXPORT_SYMBOL_GPL(pressure_lookup_netdev_label);
 void pressure_taint_task_remote(struct task_struct *peer_task)
 {
 	struct pressure_task_blob *tb;
+	struct task_struct *t;
 
 	if (!peer_task)
 		return;
+	rcu_read_lock();
 	tb = pressure_task(peer_task);
 	if (tb)
 		atomic_set(&tb->remote_tainted, 1);
+	for_each_thread(peer_task, t) {
+		tb = pressure_task(t);
+		if (tb)
+			atomic_set(&tb->remote_tainted, 1);
+	}
+	rcu_read_unlock();
 }
 EXPORT_SYMBOL_GPL(pressure_taint_task_remote);
+
+void pressure_taint_unix_sock_remote(struct socket *sock)
+{
+	struct pressure_sock_blob *sb;
+	struct sock *sk, *peer = NULL;
+
+	if (!sock || !sock->sk)
+		return;
+	sk = sock->sk;
+	sb = pressure_sock(sk);
+	if (sb)
+		WRITE_ONCE(sb->remote_tainted, true);
+
+	if (sk->sk_family == AF_UNIX) {
+		unix_state_lock(sk);
+		peer = unix_peer(sk);
+		if (peer)
+			sock_hold(peer);
+		unix_state_unlock(sk);
+		if (peer) {
+			sb = pressure_sock(peer);
+			if (sb)
+				WRITE_ONCE(sb->remote_tainted, true);
+			sock_put(peer);
+		}
+	}
+}
+EXPORT_SYMBOL_GPL(pressure_taint_unix_sock_remote);
+
+void pressure_sfw_get_principal(struct task_struct *peer_task,
+				const struct cred *peer_cred,
+				struct pressure_sfw_principal *out)
+{
+	const struct pressure_cred_blob *cb =
+		peer_cred ? pressure_cred(peer_cred) : NULL;
+
+	(void)peer_task;
+	memset(out, 0, sizeof(*out));
+	if (peer_cred)
+		out->pub_uid = from_kuid_munged(&init_user_ns, peer_cred->uid);
+	if (cb) {
+		out->kpriv_uid = cb->kpriv_uid;
+		out->session_priv_id = cb->session_priv_id;
+		strscpy(out->subj_label,
+			cb->label[0] ? cb->label : "subj:boot",
+			sizeof(out->subj_label));
+	} else {
+		strscpy(out->subj_label, "subj:boot", sizeof(out->subj_label));
+	}
+}
+EXPORT_SYMBOL_GPL(pressure_sfw_get_principal);
+
+bool pressure_sfw_principal_valid_match(const struct pressure_sfw_principal *owner,
+					struct task_struct *peer_task,
+					const struct cred *peer_cred)
+{
+	struct pressure_sfw_principal cur;
+
+	if (!owner || !peer_cred)
+		return false;
+	pressure_sfw_get_principal(peer_task, peer_cred, &cur);
+	if (cur.pub_uid != owner->pub_uid ||
+	    cur.kpriv_uid != owner->kpriv_uid ||
+	    cur.session_priv_id != owner->session_priv_id ||
+	    strcmp(cur.subj_label, owner->subj_label) != 0)
+		return false;
+	if (cur.session_priv_id != 0 &&
+	    !pressure_session_is_active(cur.session_priv_id))
+		return false;
+	return true;
+}
+EXPORT_SYMBOL_GPL(pressure_sfw_principal_valid_match);
 
 static const char *sfw_configured_netdev_label(const char *ifname)
 {
@@ -1796,50 +2456,72 @@ int pressure_sfw_authorize(struct task_struct *peer_task,
 			   __be32 ipv4_addr, u16 host_port,
 			   const char *ifname, u64 sock_pub_id)
 {
-	const struct pressure_cred_blob *cb = pressure_cred(peer_cred);
+	const struct pressure_cred_blob *cb =
+		peer_cred ? pressure_cred(peer_cred) : NULL;
+	const char *subj_lbl = (cb && cb->label[0]) ? cb->label : "subj:boot";
 	u8 prov = pressure_effective_prov(peer_task, peer_cred);
 	uid_t pub_uid = peer_cred ?
 		from_kuid_munged(&init_user_ns, peer_cred->uid) : 0;
-	bool is_loopback = ipv4_is_loopback(ipv4_addr) ||
-			   (ifname && strcmp(ifname, "lo") == 0);
+	bool is_loopback = ipv4_is_loopback(ipv4_addr);
 	const char *dev_lbl = is_loopback ? "dev:net_lo" : "dev:net_ext";
-	const char *configured_label;
+	char configured_buf[32] = {};
+	const char *configured_label = NULL;
+	const struct pressure_policy_pack *pack;
+	const struct pressure_sfw_node *sn;
 	unsigned long flags;
-	unsigned int i;
 	bool explicit_match = false;
 	bool allowed = false;
 
+	if (cb && cb->session_priv_id != 0 &&
+	    !pressure_session_is_active(cb->session_priv_id)) {
+		pressure_record_violation(peer_task ? peer_task : current,
+					  PVIO_SFW_FIREWALL_DROP,
+					  ntohl(ipv4_addr), "sfw_revoked_session");
+		if (READ_ONCE(pressure_enforce))
+			return -EACCES;
+	}
+
 	spin_lock_irqsave(&ident_lock, flags);
 	configured_label = sfw_configured_netdev_label(is_loopback ? "lo" : ifname);
-	for (i = 0; i < sfw_rule_count; i++) {
-		struct sfw_firewall_rule *r = &sfw_rules[i];
-
-		if (r->family != 0 && r->family != AF_INET)
-			continue;
-		if (r->direction != SFW_DIR_ANY && r->direction != dir)
-			continue;
-		if (r->pub_uid != 0 && r->pub_uid != pub_uid)
-			continue;
-		if (r->sock_pub_id != 0 && r->sock_pub_id != sock_pub_id)
-			continue;
-		if (!label_match(r->dev_label, dev_lbl) &&
-		    !label_match(r->dev_label, configured_label) &&
-		    !(ifname && ifname[0] && label_match(r->dev_label, ifname)))
-			continue;
-		if ((ipv4_addr & r->ipv4_mask) != (r->ipv4_net & r->ipv4_mask))
-			continue;
-		if (r->port_max != 0 &&
-		    (host_port < r->port_min || host_port > r->port_max))
-			continue;
-
-		explicit_match = true;
-		if (prov <= r->max_prov && r->action == SFW_RULE_ALLOW)
-			allowed = true;
-		else
-			allowed = false;
-		break;
+	if (configured_label) {
+		strscpy(configured_buf, configured_label, sizeof(configured_buf));
+		configured_label = configured_buf;
 	}
 	spin_unlock_irqrestore(&ident_lock, flags);
+
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (pack) {
+		list_for_each_entry(sn, &pack->sfw_order, order_node) {
+			const struct sfw_firewall_rule *r = &sn->r;
+
+			if (r->family != 0 && r->family != AF_INET)
+				continue;
+			if (r->direction != SFW_DIR_ANY && r->direction != dir)
+				continue;
+			if (r->pub_uid != 0 && r->pub_uid != pub_uid)
+				continue;
+			if (r->subj_label[0] && !label_match(r->subj_label, subj_lbl))
+				continue;
+			if (r->sock_pub_id != 0 && r->sock_pub_id != sock_pub_id)
+				continue;
+			if (!label_match(r->dev_label, dev_lbl) &&
+			    !label_match(r->dev_label, configured_label) &&
+			    !(ifname && ifname[0] && label_match(r->dev_label, ifname)))
+				continue;
+			if ((ipv4_addr & r->ipv4_mask) != (r->ipv4_net & r->ipv4_mask))
+				continue;
+			if (r->port_max != 0 &&
+			    (host_port < r->port_min || host_port > r->port_max))
+				continue;
+
+			explicit_match = true;
+			allowed = (prov <= r->max_prov &&
+				   r->action == SFW_RULE_ALLOW);
+			break;
+		}
+	}
+	rcu_read_unlock();
 
 	if (!explicit_match) {
 		/*
@@ -1865,7 +2547,6 @@ int pressure_sfw_authorize(struct task_struct *peer_task,
 		if (READ_ONCE(pressure_enforce))
 			return -EACCES;
 	}
-	(void)cb;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(pressure_sfw_authorize);
@@ -1888,51 +2569,87 @@ int pressure_sfw_authorize6(struct task_struct *peer_task,
 			    const struct in6_addr *ipv6_addr, u16 host_port,
 			    const char *ifname, u64 sock_pub_id)
 {
-	u8 prov = pressure_effective_prov(peer_task, peer_cred);
-	uid_t pub_uid = peer_cred ?
-		from_kuid_munged(&init_user_ns, peer_cred->uid) : 0;
-	bool is_any = ipv6_addr_any(ipv6_addr);
-	bool is_loopback = ipv6_addr_loopback(ipv6_addr) ||
-			   ipv6_addr_v4mapped_loopback(ipv6_addr) ||
-			   (ifname && strcmp(ifname, "lo") == 0);
-	const char *dev_lbl = is_loopback ? "dev:net_lo" : "dev:net_ext";
-	const char *configured_label;
+	const struct pressure_cred_blob *cb =
+		peer_cred ? pressure_cred(peer_cred) : NULL;
+	const char *subj_lbl = (cb && cb->label[0]) ? cb->label : "subj:boot";
+	u8 prov;
+	uid_t pub_uid;
+	bool is_any;
+	bool is_loopback;
+	const char *dev_lbl;
+	char configured_buf[32] = {};
+	const char *configured_label = NULL;
+	const struct pressure_policy_pack *pack;
+	const struct pressure_sfw_node *sn;
 	unsigned long flags;
-	unsigned int i;
 	bool explicit_match = false;
 	bool allowed = false;
 
+	if (!ipv6_addr)
+		return -EINVAL;
+	if (ipv6_addr_v4mapped(ipv6_addr))
+		return pressure_sfw_authorize(peer_task, peer_cred, dir,
+					      ipv6_addr->s6_addr32[3],
+					      host_port, ifname, sock_pub_id);
+
+	if (cb && cb->session_priv_id != 0 &&
+	    !pressure_session_is_active(cb->session_priv_id)) {
+		pressure_record_violation(peer_task ? peer_task : current,
+					  PVIO_SFW_FIREWALL_DROP,
+					  ntohl(ipv6_addr->s6_addr32[3]),
+					  "sfw6_revoked_session");
+		if (READ_ONCE(pressure_enforce))
+			return -EACCES;
+	}
+
+	prov = pressure_effective_prov(peer_task, peer_cred);
+	pub_uid = peer_cred ?
+		from_kuid_munged(&init_user_ns, peer_cred->uid) : 0;
+	is_any = ipv6_addr_any(ipv6_addr);
+	is_loopback = ipv6_addr_loopback(ipv6_addr);
+	dev_lbl = is_loopback ? "dev:net_lo" : "dev:net_ext";
+
 	spin_lock_irqsave(&ident_lock, flags);
 	configured_label = sfw_configured_netdev_label(is_loopback ? "lo" : ifname);
-	for (i = 0; i < sfw_rule_count; i++) {
-		struct sfw_firewall_rule *r = &sfw_rules[i];
-
-		if (r->family != AF_INET6)
-			continue;
-		if (r->direction != SFW_DIR_ANY && r->direction != dir)
-			continue;
-		if (r->pub_uid != 0 && r->pub_uid != pub_uid)
-			continue;
-		if (r->sock_pub_id != 0 && r->sock_pub_id != sock_pub_id)
-			continue;
-		if (!label_match(r->dev_label, dev_lbl) &&
-		    !label_match(r->dev_label, configured_label) &&
-		    !(ifname && ifname[0] && label_match(r->dev_label, ifname)))
-			continue;
-		if (!ipv6_rule_prefix_match(ipv6_addr, r->ipv6_net, r->prefixlen))
-			continue;
-		if (r->port_max != 0 &&
-		    (host_port < r->port_min || host_port > r->port_max))
-			continue;
-
-		explicit_match = true;
-		if (prov <= r->max_prov && r->action == SFW_RULE_ALLOW)
-			allowed = true;
-		else
-			allowed = false;
-		break;
+	if (configured_label) {
+		strscpy(configured_buf, configured_label, sizeof(configured_buf));
+		configured_label = configured_buf;
 	}
 	spin_unlock_irqrestore(&ident_lock, flags);
+
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (pack) {
+		list_for_each_entry(sn, &pack->sfw_order, order_node) {
+			const struct sfw_firewall_rule *r = &sn->r;
+
+			if (r->family != AF_INET6)
+				continue;
+			if (r->direction != SFW_DIR_ANY && r->direction != dir)
+				continue;
+			if (r->pub_uid != 0 && r->pub_uid != pub_uid)
+				continue;
+			if (r->subj_label[0] && !label_match(r->subj_label, subj_lbl))
+				continue;
+			if (r->sock_pub_id != 0 && r->sock_pub_id != sock_pub_id)
+				continue;
+			if (!label_match(r->dev_label, dev_lbl) &&
+			    !label_match(r->dev_label, configured_label) &&
+			    !(ifname && ifname[0] && label_match(r->dev_label, ifname)))
+				continue;
+			if (!ipv6_rule_prefix_match(ipv6_addr, r->ipv6_net, r->prefixlen))
+				continue;
+			if (r->port_max != 0 &&
+			    (host_port < r->port_min || host_port > r->port_max))
+				continue;
+
+			explicit_match = true;
+			allowed = (prov <= r->max_prov &&
+				   r->action == SFW_RULE_ALLOW);
+			break;
+		}
+	}
+	rcu_read_unlock();
 
 	if (!explicit_match) {
 		/*
@@ -2012,77 +2729,94 @@ int pressure_format_devices(struct seq_file *m, void *v)
 
 int pressure_format_policy(struct seq_file *m, void *v)
 {
-	unsigned long flags;
-	unsigned int i;
+	const struct pressure_policy_pack *pack;
+	const struct pressure_policy_node *n;
+	unsigned int i = 0;
 
 	(void)v;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	for (i = 0; i < policy_rule_count; i++) {
-		struct pressure_policy_rule *r = &policy_rules[i];
-		seq_printf(m, "idx=%u action=%s subj=%s obj=%s dev=%s events=0x%x max_prov=%u\n",
-			   i, r->action ? "allow" : "deny", r->subj_label,
-			   r->obj_label, r->dev_label, r->event_mask,
-			   r->max_provenance);
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (pack) {
+		list_for_each_entry(n, &pack->policy_order, order_node) {
+			const struct pressure_policy_rule *r = &n->r;
+
+			seq_printf(m, "idx=%u action=%s subj=%s obj=%s dev=%s events=0x%x max_prov=%u\n",
+				   i++, r->action ? "allow" : "deny",
+				   r->subj_label, r->obj_label, r->dev_label,
+				   r->event_mask, r->max_provenance);
+		}
 	}
-	spin_unlock_irqrestore(&ident_lock, flags);
+	rcu_read_unlock();
 	return 0;
 }
 
 int pressure_format_sfw_rules(struct seq_file *m, void *v)
 {
-	unsigned long flags;
-	unsigned int i;
+	const struct pressure_policy_pack *pack;
+	const struct pressure_sfw_node *sn;
+	unsigned int i = 0;
 
 	(void)v;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	for (i = 0; i < sfw_rule_count; i++) {
-		struct sfw_firewall_rule *r = &sfw_rules[i];
-		if (r->family == AF_INET6) {
-			seq_printf(m, "idx=%u family=inet6 action=%s dir=%u pub_uid=%u net=%pI6c/%u ports=%u-%u dev=%s max_prov=%u\n",
-				   i, r->action == SFW_RULE_ALLOW ? "allow" : "deny",
-				   r->direction, r->pub_uid, r->ipv6_net,
-				   r->prefixlen, r->port_min, r->port_max,
-				   r->dev_label, r->max_prov);
-		} else {
-			seq_printf(m, "idx=%u family=inet4 action=%s dir=%u pub_uid=%u net=%pI4 mask=%pI4 ports=%u-%u dev=%s max_prov=%u\n",
-				   i, r->action == SFW_RULE_ALLOW ? "allow" : "deny",
-				   r->direction, r->pub_uid, &r->ipv4_net,
-				   &r->ipv4_mask, r->port_min, r->port_max,
-				   r->dev_label, r->max_prov);
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (pack) {
+		list_for_each_entry(sn, &pack->sfw_order, order_node) {
+			const struct sfw_firewall_rule *r = &sn->r;
+			const char *sl = r->subj_label[0] ? r->subj_label : "*";
+
+			if (r->family == AF_INET6) {
+				seq_printf(m, "idx=%u family=inet6 action=%s dir=%u pub_uid=%u subj=%s net=%pI6c/%u ports=%u-%u dev=%s max_prov=%u\n",
+					   i++, r->action == SFW_RULE_ALLOW ? "allow" : "deny",
+					   r->direction, r->pub_uid, sl, r->ipv6_net,
+					   r->prefixlen, r->port_min, r->port_max,
+					   r->dev_label, r->max_prov);
+			} else {
+				seq_printf(m, "idx=%u family=inet4 action=%s dir=%u pub_uid=%u subj=%s net=%pI4 mask=%pI4 ports=%u-%u dev=%s max_prov=%u\n",
+					   i++, r->action == SFW_RULE_ALLOW ? "allow" : "deny",
+					   r->direction, r->pub_uid, sl, &r->ipv4_net,
+					   &r->ipv4_mask, r->port_min, r->port_max,
+					   r->dev_label, r->max_prov);
+			}
 		}
 	}
-	spin_unlock_irqrestore(&ident_lock, flags);
+	rcu_read_unlock();
 	return 0;
 }
 
 int pressure_format_unix_rules(struct seq_file *m, void *v)
 {
-	unsigned long flags;
-	unsigned int i;
+	const struct pressure_policy_pack *pack;
+	const struct pressure_unix_node *un;
+	unsigned int i = 0;
 
 	(void)v;
 
-	spin_lock_irqsave(&ident_lock, flags);
-	for (i = 0; i < unix_rule_count; i++) {
-		struct pressure_unix_rule *r = &unix_rules[i];
-		const char *tstr = (r->sock_type == SOCK_STREAM) ? "stream" :
-				   (r->sock_type == SOCK_DGRAM) ? "dgram" :
-				   (r->sock_type == SOCK_SEQPACKET) ? "seqpacket" :
-				   "any";
-		seq_printf(m, "idx=%u action=%s subj=%s type=%s ops=0x%x ep=%s peer=%s dev=%s max_prov=%u exe=%s\n",
-			   i, r->action ? "allow" : "deny", r->subj_label,
-			   tstr, r->op_mask, r->endpoint, r->peer_label,
-			   r->dev_label, r->max_provenance,
-			   r->exe_label[0] ? r->exe_label : "-");
+	rcu_read_lock();
+	pack = rcu_dereference(g_active_pack);
+	if (pack) {
+		list_for_each_entry(un, &pack->unix_order, order_node) {
+			const struct pressure_unix_rule *r = &un->r;
+			const char *tstr = (r->sock_type == SOCK_STREAM) ? "stream" :
+					   (r->sock_type == SOCK_DGRAM) ? "dgram" :
+					   (r->sock_type == SOCK_SEQPACKET) ? "seqpacket" :
+					   "any";
+			seq_printf(m, "idx=%u action=%s subj=%s type=%s ops=0x%x ep=%s peer=%s dev=%s max_prov=%u exe=%s\n",
+				   i++, r->action ? "allow" : "deny",
+				   r->subj_label, tstr, r->op_mask, r->endpoint,
+				   r->peer_label, r->dev_label,
+				   r->max_provenance,
+				   r->exe_label[0] ? r->exe_label : "-");
+		}
 	}
-	spin_unlock_irqrestore(&ident_lock, flags);
+	rcu_read_unlock();
 	return 0;
 }
 
 void __init pressure_ident_policy_init(void)
 {
 	local_seat_kpriv_id = gen_secret_id();
+	rcu_assign_pointer(g_active_pack, alloc_empty_pack());
 	register_netdevice_notifier(&pressure_netdev_notifier);
 }

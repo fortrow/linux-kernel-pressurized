@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * libpressureshim.so: LD_PRELOAD Transparent Dual-Stack (AF_INET & AF_INET6,
- * SOCK_STREAM & SOCK_DGRAM) -> AF_UNIX sfw Interposer
+ * libpressureshim.so: High-Performance LD_PRELOAD Dual-Stack (AF_INET &
+ * AF_INET6, SOCK_STREAM & SOCK_DGRAM) -> AF_UNIX sfw Capability-Broker Shim
  *
- * Interposes: socket, bind, listen, accept, accept4, connect, send, sendto,
- * sendmsg, writev, recv, recvfrom, recvmsg, readv, getsockname, getpeername,
- * setsockopt, getsockopt, shutdown, fcntl (O_NONBLOCK), poll, and close.
+ * Performance & Hardening Architecture:
+ * - Connected TCP streams (SFW_FLAG_STREAM_PIPE) run as native framing-free
+ *   AF_UNIX byte streams: read, write, readv, writev, send, recv, sendmsg,
+ *   recvmsg, poll, select, epoll_ctl, and epoll_wait execute natively in the
+ *   kernel with zero RPC headers, zero heap flattening, and 0us wakeup latency.
+ * - TCP listeners (SFW_FLAG_NOTIFY_READY) and UDP sockets (SFW_FLAG_DGRAM_PIPE)
+ *   receive kernel-driven AF_UNIX readiness frames, enabling native blocking
+ *   poll(), select(), and epoll_wait() without userspace sleep-polling.
+ * - 2048-slot O(1) open-addressed rwlock hash table with CSPRNG XOR-masked FD
+ *   and capability tokens in .bss, plus fork-safe out-of-band control channel.
  */
 
 #define _GNU_SOURCE
@@ -23,7 +30,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <errno.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/random.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
@@ -32,19 +41,203 @@
 #include "../../include/uapi/linux/sfw.h"
 #include "libpressuresock.h"
 
-#define MAX_SHIM_SOCKS 256
+#define SHIM_TABLE_BITS 11
+#define SHIM_TABLE_SIZE (1U << SHIM_TABLE_BITS) /* 2048 slots */
+#define SHIM_TABLE_MASK (SHIM_TABLE_SIZE - 1U)
 
-struct shim_entry {
-	bool active;
-	bool nonblock;
-	int fd;
-	int sock_type;
-	uint64_t listener_token;
+enum shim_slot_state {
+	SLOT_EMPTY     = 0,
+	SLOT_ACTIVE    = 1,
+	SLOT_TOMBSTONE = 2,
 };
 
-static struct shim_entry g_table[MAX_SHIM_SOCKS];
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+enum shim_sock_mode {
+	SHIM_MODE_RPC           = 0,
+	SHIM_MODE_STREAM_PIPE   = 1,
+	SHIM_MODE_DGRAM_PIPE    = 2,
+	SHIM_MODE_LISTEN_NOTIFY = 3,
+};
+
+struct shim_entry {
+	uint8_t state;
+	uint8_t mode;
+	bool nonblock;
+	uint16_t domain;
+	int sock_type;
+	uint32_t masked_fd;
+	uint64_t masked_token;
+};
+
+static struct shim_entry g_table[SHIM_TABLE_SIZE];
+static uint32_t g_fd_mask;
+static uint64_t g_tok_mask;
+static pthread_rwlock_t g_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+
+static pthread_mutex_t g_ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_ctrl_fd = -1;
+static pid_t g_ctrl_pid = -1;
+
 static __thread int g_in_shim;
+
+__attribute__((constructor))
+static void init_shim_masks(void)
+{
+	if (getrandom(&g_fd_mask, sizeof(g_fd_mask), 0) != sizeof(g_fd_mask))
+		g_fd_mask = 0xa5a55a5aU ^ (uint32_t)getpid();
+	if (getrandom(&g_tok_mask, sizeof(g_tok_mask), 0) != sizeof(g_tok_mask))
+		g_tok_mask = 0x9e3779b97f4a7c15ULL ^ (uint64_t)getpid();
+}
+
+static inline uint32_t hash_masked_fd(uint32_t mfd)
+{
+	return (mfd * 2654435761U) >> (32 - SHIM_TABLE_BITS);
+}
+
+static struct shim_entry *find_entry_locked(int fd)
+{
+	uint32_t target = (uint32_t)fd ^ g_fd_mask;
+	uint32_t idx = hash_masked_fd(target);
+
+	for (uint32_t n = 0; n < SHIM_TABLE_SIZE; n++) {
+		struct shim_entry *e = &g_table[(idx + n) & SHIM_TABLE_MASK];
+
+		if (e->state == SLOT_EMPTY)
+			return NULL;
+		if (e->state == SLOT_ACTIVE && e->masked_fd == target)
+			return e;
+	}
+	return NULL;
+}
+
+static void upsert_entry(int fd, uint16_t domain, int sock_type,
+			 uint8_t mode, bool nonblock, uint64_t token)
+{
+	uint32_t target = (uint32_t)fd ^ g_fd_mask;
+	uint32_t idx = hash_masked_fd(target);
+	struct shim_entry *first_free = NULL;
+
+	pthread_rwlock_wrlock(&g_rwlock);
+	for (uint32_t n = 0; n < SHIM_TABLE_SIZE; n++) {
+		struct shim_entry *e = &g_table[(idx + n) & SHIM_TABLE_MASK];
+
+		if (e->state == SLOT_ACTIVE && e->masked_fd == target) {
+			first_free = e;
+			break;
+		}
+		if (e->state != SLOT_ACTIVE && !first_free)
+			first_free = e;
+		if (e->state == SLOT_EMPTY)
+			break;
+	}
+	if (first_free) {
+		first_free->state = SLOT_ACTIVE;
+		first_free->mode = mode;
+		first_free->nonblock = nonblock;
+		first_free->domain = domain;
+		first_free->sock_type = sock_type;
+		first_free->masked_fd = target;
+		first_free->masked_token = token ^ g_tok_mask;
+	}
+	pthread_rwlock_unlock(&g_rwlock);
+}
+
+static bool lookup_shim_full(int fd, uint8_t *mode_out, bool *nb_out,
+			     uint16_t *dom_out, int *stype_out,
+			     uint64_t *tok_out)
+{
+	bool ok = false;
+
+	pthread_rwlock_rdlock(&g_rwlock);
+	struct shim_entry *e = find_entry_locked(fd);
+
+	if (e) {
+		ok = true;
+		if (mode_out)
+			*mode_out = e->mode;
+		if (nb_out)
+			*nb_out = e->nonblock;
+		if (dom_out)
+			*dom_out = e->domain;
+		if (stype_out)
+			*stype_out = e->sock_type;
+		if (tok_out)
+			*tok_out = e->masked_token ^ g_tok_mask;
+	}
+	pthread_rwlock_unlock(&g_rwlock);
+	return ok;
+}
+
+static bool remove_entry(int fd, uint8_t *mode_out)
+{
+	bool ok = false;
+
+	pthread_rwlock_wrlock(&g_rwlock);
+	struct shim_entry *e = find_entry_locked(fd);
+
+	if (e) {
+		if (mode_out)
+			*mode_out = e->mode;
+		e->state = SLOT_TOMBSTONE;
+		e->masked_fd = 0;
+		e->masked_token = 0;
+		ok = true;
+	}
+	pthread_rwlock_unlock(&g_rwlock);
+	return ok;
+}
+
+static int ensure_ctrl_fd_locked(int (*real_close_fn)(int))
+{
+	pid_t cur = getpid();
+
+	if (g_ctrl_fd >= 0 && g_ctrl_pid != cur) {
+		/* Inherited across fork(): drop parent's FD without RPC close */
+		real_close_fn(g_ctrl_fd);
+		g_ctrl_fd = -1;
+	}
+	if (g_ctrl_fd < 0) {
+		g_in_shim++;
+		g_ctrl_fd = pg_open_ctrl_channel();
+		g_in_shim--;
+		if (g_ctrl_fd >= 0)
+			g_ctrl_pid = cur;
+	}
+	return g_ctrl_fd;
+}
+
+static void reset_ctrl_fd_locked(int (*real_close_fn)(int))
+{
+	if (g_ctrl_fd >= 0) {
+		real_close_fn(g_ctrl_fd);
+		g_ctrl_fd = -1;
+	}
+}
+
+static int get_real_close(int fd)
+{
+	static int (*real_close)(int);
+
+	if (!real_close)
+		real_close = dlsym(RTLD_NEXT, "close");
+	return real_close(fd);
+}
+
+static void set_native_nonblock(int fd, bool nb)
+{
+	static int (*real_fcntl)(int, int, ...);
+
+	if (!real_fcntl)
+		real_fcntl = dlsym(RTLD_NEXT, "fcntl");
+	int fl = real_fcntl(fd, F_GETFL, 0);
+
+	if (fl >= 0) {
+		if (nb)
+			fl |= O_NONBLOCK;
+		else
+			fl &= ~O_NONBLOCK;
+		(void)real_fcntl(fd, F_SETFL, fl);
+	}
+}
 
 static bool use_sfw_resolver(void)
 {
@@ -78,7 +271,7 @@ static int resolve_in_helper(const char *node, char address[INET_ADDRSTRLEN])
 	posix_spawn_file_actions_destroy(&actions);
 	if (rc)
 		goto close_pipe;
-	close(fds[1]);
+	get_real_close(fds[1]);
 	while (used < sizeof(reply)) {
 		ssize_t n = read(fds[0], reply + used, sizeof(reply) - used);
 
@@ -88,7 +281,7 @@ static int resolve_in_helper(const char *node, char address[INET_ADDRSTRLEN])
 			break;
 		used += (size_t)n;
 	}
-	close(fds[0]);
+	get_real_close(fds[0]);
 	do {
 		waited = waitpid(child, &status, 0);
 	} while (waited < 0 && errno == EINTR);
@@ -102,8 +295,8 @@ static int resolve_in_helper(const char *node, char address[INET_ADDRSTRLEN])
 	return 0;
 
 close_pipe:
-	close(fds[0]);
-	close(fds[1]);
+	get_real_close(fds[0]);
+	get_real_close(fds[1]);
 	errno = rc;
 	return EAI_SYSTEM;
 }
@@ -136,50 +329,10 @@ int getaddrinfo(const char *node, const char *service,
 	return real_getaddrinfo(address, service, &requested, result);
 }
 
-static struct shim_entry *find_entry(int fd)
-{
-	for (int i = 0; i < MAX_SHIM_SOCKS; i++) {
-		if (g_table[i].active && g_table[i].fd == fd)
-			return &g_table[i];
-	}
-	return NULL;
-}
-
-static void add_entry(int fd, int sock_type, bool nonblock)
-{
-	pthread_mutex_lock(&g_lock);
-	for (int i = 0; i < MAX_SHIM_SOCKS; i++) {
-		if (!g_table[i].active) {
-			g_table[i].active = true;
-			g_table[i].nonblock = nonblock;
-			g_table[i].fd = fd;
-			g_table[i].sock_type = sock_type;
-			g_table[i].listener_token = 0;
-			break;
-		}
-	}
-	pthread_mutex_unlock(&g_lock);
-}
-
-static bool lookup_shim(int fd, bool *nb_out, uint64_t *tok_out)
-{
-	bool ok = false;
-	pthread_mutex_lock(&g_lock);
-	struct shim_entry *e = find_entry(fd);
-	if (e) {
-		ok = true;
-		if (nb_out)
-			*nb_out = e->nonblock;
-		if (tok_out)
-			*tok_out = e->listener_token;
-	}
-	pthread_mutex_unlock(&g_lock);
-	return ok;
-}
-
 int socket(int domain, int type, int protocol)
 {
 	static int (*real_socket)(int, int, int);
+
 	if (!real_socket)
 		real_socket = dlsym(RTLD_NEXT, "socket");
 
@@ -190,12 +343,23 @@ int socket(int domain, int type, int protocol)
 	if (!g_in_shim && (domain == AF_INET || domain == AF_INET6)) {
 		bool nb = (type & SOCK_NONBLOCK) != 0;
 		int base_type = type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+		uint16_t sfw_fl = (base_type == SOCK_DGRAM) ?
+				  SFW_FLAG_DGRAM_PIPE : 0;
+		uint8_t smode = (base_type == SOCK_DGRAM) ?
+				SHIM_MODE_DGRAM_PIPE : SHIM_MODE_RPC;
+		uint64_t tok = 0;
 		int ufd;
-		g_in_shim = 1;
-		ufd = pg_socket(domain, base_type, protocol);
-		g_in_shim = 0;
-		if (ufd >= 0)
-			add_entry(ufd, base_type, nb);
+
+		g_in_shim++;
+		ufd = pg_socket_ex(domain, type & ~SOCK_NONBLOCK, protocol,
+				   sfw_fl, &tok);
+		g_in_shim--;
+		if (ufd >= 0) {
+			if (nb && smode == SHIM_MODE_DGRAM_PIPE)
+				set_native_nonblock(ufd, true);
+			upsert_entry(ufd, (uint16_t)domain, base_type, smode,
+				     nb, tok);
+		}
 		return ufd;
 	}
 	return real_socket(domain, type, protocol);
@@ -204,15 +368,36 @@ int socket(int domain, int type, int protocol)
 int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
 {
 	static int (*real_bind)(int, const struct sockaddr *, socklen_t);
+	uint8_t mode;
+	uint64_t tok;
+
 	if (!real_bind)
 		real_bind = dlsym(RTLD_NEXT, "bind");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL) && addr &&
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, &tok) && addr &&
 	    (addr->sa_family == AF_INET || addr->sa_family == AF_INET6)) {
 		int rc;
-		g_in_shim = 1;
-		rc = pg_bind_sa(sockfd, addr, addrlen, NULL);
-		g_in_shim = 0;
+
+		if (mode == SHIM_MODE_RPC) {
+			g_in_shim++;
+			rc = pg_bind_sa(sockfd, addr, addrlen, NULL);
+			g_in_shim--;
+			return rc;
+		}
+		pthread_mutex_lock(&g_ctrl_lock);
+		int cfd = ensure_ctrl_fd_locked(get_real_close);
+
+		if (cfd < 0) {
+			pthread_mutex_unlock(&g_ctrl_lock);
+			return -1;
+		}
+		g_in_shim++;
+		rc = pg_ctrl_bind_sa(cfd, tok, addr, addrlen, NULL);
+		g_in_shim--;
+		if (rc < 0 && errno == EIO)
+			reset_ctrl_fd_locked(get_real_close);
+		pthread_mutex_unlock(&g_ctrl_lock);
 		return rc;
 	}
 	return real_bind(sockfd, addr, addrlen);
@@ -221,22 +406,36 @@ int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
 int listen(int sockfd, int backlog)
 {
 	static int (*real_listen)(int, int);
+	uint8_t mode;
+	bool nb = false;
+
 	(void)backlog;
 	if (!real_listen)
 		real_listen = dlsym(RTLD_NEXT, "listen");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL)) {
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, &nb, NULL, NULL, NULL)) {
 		uint64_t tok = 0;
 		int rc;
-		g_in_shim = 1;
-		rc = pg_listen(sockfd, &tok);
-		g_in_shim = 0;
+
+		if (mode != SHIM_MODE_RPC) {
+			errno = EINVAL;
+			return -1;
+		}
+		g_in_shim++;
+		rc = pg_listen_flags(sockfd, SFW_FLAG_NOTIFY_READY, &tok);
+		g_in_shim--;
 		if (rc == 0) {
-			pthread_mutex_lock(&g_lock);
-			struct shim_entry *e = find_entry(sockfd);
-			if (e)
-				e->listener_token = tok;
-			pthread_mutex_unlock(&g_lock);
+			pthread_rwlock_wrlock(&g_rwlock);
+			struct shim_entry *e = find_entry_locked(sockfd);
+
+			if (e) {
+				e->mode = SHIM_MODE_LISTEN_NOTIFY;
+				e->masked_token = tok ^ g_tok_mask;
+			}
+			pthread_rwlock_unlock(&g_rwlock);
+			if (nb)
+				set_native_nonblock(sockfd, true);
 		}
 		return rc;
 	}
@@ -246,24 +445,45 @@ int listen(int sockfd, int backlog)
 int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 {
 	static int (*real_accept4)(int, struct sockaddr *, socklen_t *, int);
+	static ssize_t (*real_recv)(int, void *, size_t, int);
 	bool listen_nb = false;
+	uint16_t dom = AF_INET;
 	uint64_t tok = 0;
 
 	if (!real_accept4)
 		real_accept4 = dlsym(RTLD_NEXT, "accept4");
+	if (!real_recv)
+		real_recv = dlsym(RTLD_NEXT, "recv");
 
-	if (!g_in_shim && lookup_shim(sockfd, &listen_nb, &tok)) {
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, NULL, &listen_nb, &dom, NULL, &tok)) {
 		struct sockaddr_storage peer = {};
 		socklen_t plen = 0;
-		uint16_t sfw_fl = listen_nb ? SFW_FLAG_NONBLOCK : 0;
+		uint16_t sfw_fl = (listen_nb ? SFW_FLAG_NONBLOCK : 0) |
+				  SFW_FLAG_STREAM_PIPE;
+		uint64_t child_tok = 0;
+		char drain[16];
 		int nfd;
-		g_in_shim = 1;
-		nfd = pg_accept_sa_flags(sockfd, tok, &peer, &plen, sfw_fl);
-		g_in_shim = 0;
+
+		/* Drain readiness beacon; kernel re-arms if more SYNs remain */
+		while (real_recv(sockfd, drain, sizeof(drain), MSG_DONTWAIT) > 0) {
+		}
+
+		g_in_shim++;
+		nfd = pg_accept_sa_ex(sockfd, tok, &peer, &plen, sfw_fl,
+				      flags & SOCK_CLOEXEC, &child_tok);
+		g_in_shim--;
 		if (nfd >= 0) {
-			add_entry(nfd, SOCK_STREAM, (flags & SOCK_NONBLOCK) != 0);
+			bool child_nb = (flags & SOCK_NONBLOCK) != 0;
+
+			if (child_nb)
+				set_native_nonblock(nfd, true);
+			upsert_entry(nfd, peer.ss_family ? peer.ss_family : dom,
+				     SOCK_STREAM, SHIM_MODE_STREAM_PIPE,
+				     child_nb, child_tok);
 			if (addr && addrlen && plen > 0) {
 				socklen_t cp = *addrlen < plen ? *addrlen : plen;
+
 				memcpy(addr, &peer, cp);
 				*addrlen = plen;
 			}
@@ -276,10 +496,12 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
 {
 	static int (*real_accept)(int, struct sockaddr *, socklen_t *);
+
 	if (!real_accept)
 		real_accept = dlsym(RTLD_NEXT, "accept");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL))
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, NULL, NULL, NULL, NULL, NULL))
 		return accept4(sockfd, addr, addrlen, 0);
 	return real_accept(sockfd, addr, addrlen);
 }
@@ -287,15 +509,54 @@ int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
 {
 	static int (*real_connect)(int, const struct sockaddr *, socklen_t);
+	uint8_t mode;
+	bool nb = false;
+	int stype = SOCK_STREAM;
+	uint64_t tok = 0;
+
 	if (!real_connect)
 		real_connect = dlsym(RTLD_NEXT, "connect");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL) && addr &&
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, &nb, NULL, &stype, &tok) && addr &&
 	    (addr->sa_family == AF_INET || addr->sa_family == AF_INET6)) {
 		int rc;
-		g_in_shim = 1;
-		rc = pg_connect_sa(sockfd, addr, addrlen, NULL);
-		g_in_shim = 0;
+
+		if (mode == SHIM_MODE_DGRAM_PIPE || stype == SOCK_DGRAM) {
+			pthread_mutex_lock(&g_ctrl_lock);
+			int cfd = ensure_ctrl_fd_locked(get_real_close);
+
+			if (cfd < 0) {
+				pthread_mutex_unlock(&g_ctrl_lock);
+				return -1;
+			}
+			g_in_shim++;
+			rc = pg_ctrl_connect_sa(cfd, tok, addr, addrlen, NULL);
+			g_in_shim--;
+			pthread_mutex_unlock(&g_ctrl_lock);
+			return rc;
+		}
+
+		if (mode != SHIM_MODE_RPC) {
+			errno = EISCONN;
+			return -1;
+		}
+		g_in_shim++;
+		rc = pg_connect_sa_flags(sockfd, addr, addrlen, NULL,
+					 SFW_FLAG_STREAM_PIPE, &tok);
+		g_in_shim--;
+		if (rc == 0) {
+			pthread_rwlock_wrlock(&g_rwlock);
+			struct shim_entry *e = find_entry_locked(sockfd);
+
+			if (e) {
+				e->mode = SHIM_MODE_STREAM_PIPE;
+				e->masked_token = tok ^ g_tok_mask;
+			}
+			pthread_rwlock_unlock(&g_rwlock);
+			if (nb)
+				set_native_nonblock(sockfd, true);
+		}
 		return rc;
 	}
 	return real_connect(sockfd, addr, addrlen);
@@ -306,17 +567,45 @@ ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
 {
 	static ssize_t (*real_sendto)(int, const void *, size_t, int,
 				      const struct sockaddr *, socklen_t);
+	static ssize_t (*real_send)(int, const void *, size_t, int);
+	uint8_t mode;
 	bool nb = false;
+	uint64_t tok = 0;
+
 	if (!real_sendto)
 		real_sendto = dlsym(RTLD_NEXT, "sendto");
+	if (!real_send)
+		real_send = dlsym(RTLD_NEXT, "send");
 
-	if (!g_in_shim && lookup_shim(sockfd, &nb, NULL)) {
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, &nb, NULL, NULL, &tok)) {
+		if (mode == SHIM_MODE_STREAM_PIPE)
+			return real_send(sockfd, buf, len, flags | MSG_NOSIGNAL);
+
 		uint16_t sfw_fl = (nb || (flags & MSG_DONTWAIT)) ?
 				  SFW_FLAG_NONBLOCK : 0;
 		ssize_t r;
-		g_in_shim = 1;
-		r = pg_sendto_sa(sockfd, buf, len, sfw_fl, dest_addr, addrlen, NULL);
-		g_in_shim = 0;
+
+		if (mode == SHIM_MODE_DGRAM_PIPE) {
+			pthread_mutex_lock(&g_ctrl_lock);
+			int cfd = ensure_ctrl_fd_locked(get_real_close);
+
+			if (cfd < 0) {
+				pthread_mutex_unlock(&g_ctrl_lock);
+				return -1;
+			}
+			g_in_shim++;
+			r = pg_ctrl_sendto_sa(cfd, tok, buf, len, sfw_fl,
+					      dest_addr, addrlen, NULL);
+			g_in_shim--;
+			pthread_mutex_unlock(&g_ctrl_lock);
+			return r;
+		}
+
+		g_in_shim++;
+		r = pg_sendto_sa(sockfd, buf, len, sfw_fl, dest_addr, addrlen,
+				 NULL);
+		g_in_shim--;
 		return r;
 	}
 	return real_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
@@ -325,12 +614,110 @@ ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
 ssize_t send(int sockfd, const void *buf, size_t len, int flags)
 {
 	static ssize_t (*real_send)(int, const void *, size_t, int);
+	uint8_t mode;
+
 	if (!real_send)
 		real_send = dlsym(RTLD_NEXT, "send");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL))
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, NULL)) {
+		if (mode == SHIM_MODE_STREAM_PIPE)
+			return real_send(sockfd, buf, len, flags | MSG_NOSIGNAL);
 		return sendto(sockfd, buf, len, flags, NULL, 0);
+	}
 	return real_send(sockfd, buf, len, flags);
+}
+
+static ssize_t recv_dgram_framed(int sockfd, void *buf, size_t len, int flags,
+				 bool nb, struct sockaddr *src_addr,
+				 socklen_t *addrlen,
+				 ssize_t (*real_recv)(int, void *, size_t, int))
+{
+	struct sfw_dgram_hdr dhdr;
+	int first_fl = (nb || (flags & MSG_DONTWAIT)) ? MSG_DONTWAIT : 0;
+	ssize_t r = real_recv(sockfd, &dhdr, sizeof(dhdr), first_fl);
+
+	if (r < 0)
+		return -1;
+	if (r == 0) {
+		errno = ECONNRESET;
+		return -1;
+	}
+	size_t hoff = (size_t)r;
+
+	while (hoff < sizeof(dhdr)) {
+		r = real_recv(sockfd, (char *)&dhdr + hoff,
+			      sizeof(dhdr) - hoff, 0);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR)
+				continue;
+			errno = EIO;
+			return -1;
+		}
+		hoff += (size_t)r;
+	}
+	if (dhdr.magic != SFW_DGRAM_MAGIC || dhdr.payload_len > 65536) {
+		errno = EPROTO;
+		return -1;
+	}
+
+	size_t copy_len = len < dhdr.payload_len ? len : dhdr.payload_len;
+	size_t poff = 0;
+
+	while (poff < copy_len) {
+		r = real_recv(sockfd, (char *)buf + poff, copy_len - poff, 0);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR)
+				continue;
+			errno = EIO;
+			return -1;
+		}
+		poff += (size_t)r;
+	}
+
+	size_t rem = dhdr.payload_len - copy_len;
+	char discard[512];
+
+	while (rem > 0) {
+		size_t chunk = rem < sizeof(discard) ? rem : sizeof(discard);
+
+		r = real_recv(sockfd, discard, chunk, 0);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR)
+				continue;
+			errno = EIO;
+			return -1;
+		}
+		rem -= (size_t)r;
+	}
+
+	if (src_addr && addrlen) {
+		struct sockaddr_storage ss = {};
+		socklen_t sl = 0;
+
+		if (dhdr.family == AF_INET6) {
+			struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+
+			s6->sin6_family = AF_INET6;
+			memcpy(&s6->sin6_addr, dhdr.peer_addr6, 16);
+			s6->sin6_port = dhdr.peer_port;
+			sl = sizeof(*s6);
+		} else {
+			struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+
+			s4->sin_family = AF_INET;
+			s4->sin_addr.s_addr = dhdr.peer_addr;
+			s4->sin_port = dhdr.peer_port;
+			sl = sizeof(*s4);
+		}
+		socklen_t cp = *addrlen < sl ? *addrlen : sl;
+
+		memcpy(src_addr, &ss, cp);
+		*addrlen = sl;
+	}
+
+	return (flags & MSG_TRUNC) ? (ssize_t)dhdr.payload_len :
+				     (ssize_t)copy_len;
 }
 
 ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags,
@@ -338,38 +725,45 @@ ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags,
 {
 	static ssize_t (*real_recvfrom)(int, void *, size_t, int,
 					struct sockaddr *, socklen_t *);
+	static ssize_t (*real_recv)(int, void *, size_t, int);
+	uint8_t mode;
 	bool nb = false;
-	int stype = SOCK_STREAM;
+
 	if (!real_recvfrom)
 		real_recvfrom = dlsym(RTLD_NEXT, "recvfrom");
+	if (!real_recv)
+		real_recv = dlsym(RTLD_NEXT, "recv");
 
-	pthread_mutex_lock(&g_lock);
-	struct shim_entry *e = find_entry(sockfd);
-	bool is_shim = (e != NULL);
-	if (e) {
-		nb = e->nonblock;
-		stype = e->sock_type;
-	}
-	pthread_mutex_unlock(&g_lock);
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, &nb, NULL, NULL, NULL)) {
+		if (mode == SHIM_MODE_STREAM_PIPE) {
+			if (src_addr && addrlen)
+				(void)getpeername(sockfd, src_addr, addrlen);
+			return real_recv(sockfd, buf, len, flags);
+		}
+		if (mode == SHIM_MODE_DGRAM_PIPE)
+			return recv_dgram_framed(sockfd, buf, len, flags, nb,
+						 src_addr, addrlen, real_recv);
 
-	if (!g_in_shim && is_shim) {
 		uint16_t sfw_fl = (nb || (flags & MSG_DONTWAIT)) ?
 				  SFW_FLAG_NONBLOCK : 0;
+		struct sockaddr_storage ss = {};
+		socklen_t sl = 0;
 		ssize_t r;
-		g_in_shim = 1;
-		if (stype == SOCK_DGRAM || src_addr != NULL) {
-			struct sockaddr_storage ss = {};
-			socklen_t sl = 0;
+
+		g_in_shim++;
+		if (src_addr != NULL) {
 			r = pg_recvfrom_sa(sockfd, buf, len, sfw_fl, &ss, &sl);
-			if (r >= 0 && src_addr && addrlen && sl > 0) {
+			if (r >= 0 && addrlen && sl > 0) {
 				socklen_t cp = *addrlen < sl ? *addrlen : sl;
+
 				memcpy(src_addr, &ss, cp);
 				*addrlen = sl;
 			}
 		} else {
 			r = pg_recv(sockfd, buf, len, sfw_fl);
 		}
-		g_in_shim = 0;
+		g_in_shim--;
 		return r;
 	}
 	return real_recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
@@ -378,21 +772,34 @@ ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags,
 ssize_t recv(int sockfd, void *buf, size_t len, int flags)
 {
 	static ssize_t (*real_recv)(int, void *, size_t, int);
+	uint8_t mode;
+
 	if (!real_recv)
 		real_recv = dlsym(RTLD_NEXT, "recv");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL))
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, NULL)) {
+		if (mode == SHIM_MODE_STREAM_PIPE)
+			return real_recv(sockfd, buf, len, flags);
 		return recvfrom(sockfd, buf, len, flags, NULL, NULL);
+	}
 	return real_recv(sockfd, buf, len, flags);
 }
 
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 {
 	static ssize_t (*real_writev)(int, const struct iovec *, int);
+	uint8_t mode;
+
 	if (!real_writev)
 		real_writev = dlsym(RTLD_NEXT, "writev");
 
-	if (!g_in_shim && lookup_shim(fd, NULL, NULL) && iov && iovcnt > 0) {
+	if (!g_in_shim &&
+	    lookup_shim_full(fd, &mode, NULL, NULL, NULL, NULL) &&
+	    iov && iovcnt > 0) {
+		if (mode == SHIM_MODE_STREAM_PIPE)
+			return real_writev(fd, iov, iovcnt);
+
 		size_t total = 0;
 		for (int i = 0; i < iovcnt; i++)
 			total += iov[i].iov_len;
@@ -419,10 +826,17 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
 {
 	static ssize_t (*real_readv)(int, const struct iovec *, int);
+	uint8_t mode;
+
 	if (!real_readv)
 		real_readv = dlsym(RTLD_NEXT, "readv");
 
-	if (!g_in_shim && lookup_shim(fd, NULL, NULL) && iov && iovcnt > 0) {
+	if (!g_in_shim &&
+	    lookup_shim_full(fd, &mode, NULL, NULL, NULL, NULL) &&
+	    iov && iovcnt > 0) {
+		if (mode == SHIM_MODE_STREAM_PIPE)
+			return real_readv(fd, iov, iovcnt);
+
 		size_t total = 0;
 		for (int i = 0; i < iovcnt; i++)
 			total += iov[i].iov_len;
@@ -450,10 +864,20 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags)
 {
 	static ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
+	uint8_t mode;
+
 	if (!real_sendmsg)
 		real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL) && msg) {
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, NULL) && msg) {
+		if (mode == SHIM_MODE_STREAM_PIPE && !msg->msg_control) {
+			struct msghdr smsg = *msg;
+
+			smsg.msg_name = NULL;
+			smsg.msg_namelen = 0;
+			return real_sendmsg(sockfd, &smsg, flags | MSG_NOSIGNAL);
+		}
 		size_t total = 0;
 		for (size_t i = 0; i < msg->msg_iovlen; i++)
 			total += msg->msg_iov[i].iov_len;
@@ -482,10 +906,16 @@ ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags)
 ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags)
 {
 	static ssize_t (*real_recvmsg)(int, struct msghdr *, int);
+	uint8_t mode;
+
 	if (!real_recvmsg)
 		real_recvmsg = dlsym(RTLD_NEXT, "recvmsg");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL) && msg) {
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, NULL) && msg) {
+		if (mode == SHIM_MODE_STREAM_PIPE && !msg->msg_name)
+			return real_recvmsg(sockfd, msg, flags);
+
 		size_t total = 0;
 		for (size_t i = 0; i < msg->msg_iovlen; i++)
 			total += msg->msg_iov[i].iov_len;
@@ -519,18 +949,38 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags)
 int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
 {
 	static int (*real_getsockname)(int, struct sockaddr *, socklen_t *);
+	uint8_t mode;
+	uint64_t tok = 0;
+
 	if (!real_getsockname)
 		real_getsockname = dlsym(RTLD_NEXT, "getsockname");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL)) {
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, &tok)) {
 		struct sockaddr_storage ss = {};
 		socklen_t sl = 0;
 		int rc;
-		g_in_shim = 1;
-		rc = pg_getsockname_sa(sockfd, &ss, &sl);
-		g_in_shim = 0;
+
+		if (mode == SHIM_MODE_RPC) {
+			g_in_shim++;
+			rc = pg_getsockname_sa(sockfd, &ss, &sl);
+			g_in_shim--;
+		} else {
+			pthread_mutex_lock(&g_ctrl_lock);
+			int cfd = ensure_ctrl_fd_locked(get_real_close);
+
+			if (cfd < 0) {
+				pthread_mutex_unlock(&g_ctrl_lock);
+				return -1;
+			}
+			g_in_shim++;
+			rc = pg_ctrl_getsockname_sa(cfd, tok, &ss, &sl);
+			g_in_shim--;
+			pthread_mutex_unlock(&g_ctrl_lock);
+		}
 		if (rc == 0 && addr && addrlen && sl > 0) {
 			socklen_t cp = *addrlen < sl ? *addrlen : sl;
+
 			memcpy(addr, &ss, cp);
 			*addrlen = sl;
 		}
@@ -542,18 +992,38 @@ int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
 int getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
 {
 	static int (*real_getpeername)(int, struct sockaddr *, socklen_t *);
+	uint8_t mode;
+	uint64_t tok = 0;
+
 	if (!real_getpeername)
 		real_getpeername = dlsym(RTLD_NEXT, "getpeername");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL)) {
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, &tok)) {
 		struct sockaddr_storage ss = {};
 		socklen_t sl = 0;
 		int rc;
-		g_in_shim = 1;
-		rc = pg_getpeername_sa(sockfd, &ss, &sl);
-		g_in_shim = 0;
+
+		if (mode == SHIM_MODE_RPC) {
+			g_in_shim++;
+			rc = pg_getpeername_sa(sockfd, &ss, &sl);
+			g_in_shim--;
+		} else {
+			pthread_mutex_lock(&g_ctrl_lock);
+			int cfd = ensure_ctrl_fd_locked(get_real_close);
+
+			if (cfd < 0) {
+				pthread_mutex_unlock(&g_ctrl_lock);
+				return -1;
+			}
+			g_in_shim++;
+			rc = pg_ctrl_getpeername_sa(cfd, tok, &ss, &sl);
+			g_in_shim--;
+			pthread_mutex_unlock(&g_ctrl_lock);
+		}
 		if (rc == 0 && addr && addrlen && sl > 0) {
 			socklen_t cp = *addrlen < sl ? *addrlen : sl;
+
 			memcpy(addr, &ss, cp);
 			*addrlen = sl;
 		}
@@ -566,13 +1036,18 @@ int setsockopt(int sockfd, int level, int optname, const void *optval,
 	       socklen_t optlen)
 {
 	static int (*real_setsockopt)(int, int, int, const void *, socklen_t);
+	uint8_t mode;
+	uint64_t tok = 0;
+
 	if (!real_setsockopt)
 		real_setsockopt = dlsym(RTLD_NEXT, "setsockopt");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL)) {
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, &tok)) {
 		int val = (optval && optlen >= (socklen_t)sizeof(int)) ?
 			  *(const int *)optval : 1;
 		uint16_t oid = 0;
+
 		if (level == SOL_SOCKET && optname == SO_REUSEADDR)
 			oid = SFW_SOCKOPT_REUSEADDR;
 		else if (level == SOL_SOCKET && optname == SO_REUSEPORT)
@@ -586,27 +1061,95 @@ int setsockopt(int sockfd, int level, int optname, const void *optval,
 		else if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY)
 			oid = SFW_SOCKOPT_IPV6_V6ONLY;
 		else
-			return 0; /* Benign unsupported tuning option */
+			return 0;
 
-		g_in_shim = 1;
-		int rc = pg_setsockopt_int(sockfd, oid, val);
-		g_in_shim = 0;
+		if (mode == SHIM_MODE_RPC) {
+			g_in_shim++;
+			int rc = pg_setsockopt_int(sockfd, oid, val);
+			g_in_shim--;
+			return rc;
+		}
+
+		pthread_mutex_lock(&g_ctrl_lock);
+		int cfd = ensure_ctrl_fd_locked(get_real_close);
+
+		if (cfd < 0) {
+			pthread_mutex_unlock(&g_ctrl_lock);
+			return -1;
+		}
+		g_in_shim++;
+		int rc = pg_ctrl_setsockopt_int(cfd, tok, oid, val);
+		g_in_shim--;
+		pthread_mutex_unlock(&g_ctrl_lock);
 		return rc;
 	}
 	return real_setsockopt(sockfd, level, optname, optval, optlen);
 }
 
+int getsockopt(int sockfd, int level, int optname, void *optval,
+	       socklen_t *optlen)
+{
+	static int (*real_getsockopt)(int, int, int, void *, socklen_t *);
+	uint16_t dom = AF_INET;
+	int stype = SOCK_STREAM;
+
+	if (!real_getsockopt)
+		real_getsockopt = dlsym(RTLD_NEXT, "getsockopt");
+
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, NULL, NULL, &dom, &stype, NULL)) {
+		if (level == SOL_SOCKET && optval && optlen &&
+		    *optlen >= (socklen_t)sizeof(int)) {
+			if (optname == SO_TYPE) {
+				*(int *)optval = stype;
+				*optlen = sizeof(int);
+				return 0;
+			}
+			if (optname == SO_DOMAIN) {
+				*(int *)optval = (int)dom;
+				*optlen = sizeof(int);
+				return 0;
+			}
+			if (optname == SO_ERROR)
+				return real_getsockopt(sockfd, SOL_SOCKET,
+						       SO_ERROR, optval,
+						       optlen);
+		}
+		return 0;
+	}
+	return real_getsockopt(sockfd, level, optname, optval, optlen);
+}
+
 int shutdown(int sockfd, int how)
 {
 	static int (*real_shutdown)(int, int);
+	uint8_t mode;
+	uint64_t tok = 0;
+
 	if (!real_shutdown)
 		real_shutdown = dlsym(RTLD_NEXT, "shutdown");
 
-	if (!g_in_shim && lookup_shim(sockfd, NULL, NULL)) {
-		int rc;
-		g_in_shim = 1;
-		rc = pg_shutdown(sockfd, how);
-		g_in_shim = 0;
+	if (!g_in_shim &&
+	    lookup_shim_full(sockfd, &mode, NULL, NULL, NULL, &tok)) {
+		if (mode == SHIM_MODE_STREAM_PIPE)
+			return real_shutdown(sockfd, how);
+		if (mode == SHIM_MODE_RPC) {
+			g_in_shim++;
+			int rc = pg_shutdown(sockfd, how);
+			g_in_shim--;
+			return rc;
+		}
+		pthread_mutex_lock(&g_ctrl_lock);
+		int cfd = ensure_ctrl_fd_locked(get_real_close);
+
+		if (cfd < 0) {
+			pthread_mutex_unlock(&g_ctrl_lock);
+			return -1;
+		}
+		g_in_shim++;
+		int rc = pg_ctrl_shutdown(cfd, tok, how);
+		g_in_shim--;
+		pthread_mutex_unlock(&g_ctrl_lock);
 		return rc;
 	}
 	return real_shutdown(sockfd, how);
@@ -626,101 +1169,189 @@ int fcntl(int fd, int cmd, ...)
 	va_end(ap);
 
 	if (!g_in_shim && (cmd == F_SETFL || cmd == F_GETFL)) {
-		pthread_mutex_lock(&g_lock);
-		struct shim_entry *e = find_entry(fd);
+		uint8_t mode = SHIM_MODE_RPC;
+		bool found = false;
+		bool nb = false;
+
+		pthread_rwlock_wrlock(&g_rwlock);
+		struct shim_entry *e = find_entry_locked(fd);
+
 		if (e) {
-			if (cmd == F_SETFL) {
+			found = true;
+			mode = e->mode;
+			if (cmd == F_SETFL)
 				e->nonblock = (arg & O_NONBLOCK) != 0;
-				pthread_mutex_unlock(&g_lock);
-				return 0;
-			} else {
-				int fl = O_RDWR | (e->nonblock ? O_NONBLOCK : 0);
-				pthread_mutex_unlock(&g_lock);
-				return fl;
-			}
+			nb = e->nonblock;
 		}
-		pthread_mutex_unlock(&g_lock);
+		pthread_rwlock_unlock(&g_rwlock);
+
+		if (found) {
+			if (cmd == F_SETFL) {
+				if (mode != SHIM_MODE_RPC)
+					return real_fcntl(fd, F_SETFL, arg);
+				return 0;
+			}
+			return O_RDWR | (nb ? O_NONBLOCK : 0);
+		}
 	}
+
+	if (!g_in_shim && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
+		uint8_t mode;
+		bool nb;
+		uint16_t dom;
+		int stype;
+		uint64_t tok;
+		int nfd = real_fcntl(fd, cmd, arg);
+
+		if (nfd >= 0 &&
+		    lookup_shim_full(fd, &mode, &nb, &dom, &stype, &tok))
+			upsert_entry(nfd, dom, stype, mode, nb, tok);
+		return nfd;
+	}
+
 	return real_fcntl(fd, cmd, arg);
+}
+
+int dup(int oldfd)
+{
+	static int (*real_dup)(int);
+	uint8_t mode;
+	bool nb;
+	uint16_t dom;
+	int stype;
+	uint64_t tok;
+
+	if (!real_dup)
+		real_dup = dlsym(RTLD_NEXT, "dup");
+	int nfd = real_dup(oldfd);
+
+	if (nfd >= 0 && !g_in_shim &&
+	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok))
+		upsert_entry(nfd, dom, stype, mode, nb, tok);
+	return nfd;
+}
+
+int dup2(int oldfd, int newfd)
+{
+	static int (*real_dup2)(int, int);
+	uint8_t mode;
+	bool nb;
+	uint16_t dom;
+	int stype;
+	uint64_t tok;
+
+	if (!real_dup2)
+		real_dup2 = dlsym(RTLD_NEXT, "dup2");
+	if (oldfd == newfd)
+		return real_dup2(oldfd, newfd);
+	if (!g_in_shim)
+		(void)remove_entry(newfd, NULL);
+	int nfd = real_dup2(oldfd, newfd);
+
+	if (nfd >= 0 && !g_in_shim &&
+	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok))
+		upsert_entry(nfd, dom, stype, mode, nb, tok);
+	return nfd;
+}
+
+int dup3(int oldfd, int newfd, int flags)
+{
+	static int (*real_dup3)(int, int, int);
+	uint8_t mode;
+	bool nb;
+	uint16_t dom;
+	int stype;
+	uint64_t tok;
+
+	if (!real_dup3)
+		real_dup3 = dlsym(RTLD_NEXT, "dup3");
+	if (oldfd != newfd && !g_in_shim)
+		(void)remove_entry(newfd, NULL);
+	int nfd = real_dup3(oldfd, newfd, flags);
+
+	if (nfd >= 0 && !g_in_shim &&
+	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok))
+		upsert_entry(nfd, dom, stype, mode, nb, tok);
+	return nfd;
+}
+
+int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+{
+	static int (*real_epoll_ctl)(int, int, int, struct epoll_event *);
+	uint8_t mode;
+
+	if (!real_epoll_ctl)
+		real_epoll_ctl = dlsym(RTLD_NEXT, "epoll_ctl");
+
+	if (!g_in_shim && event && (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) &&
+	    lookup_shim_full(fd, &mode, NULL, NULL, NULL, NULL) &&
+	    mode == SHIM_MODE_LISTEN_NOTIFY) {
+		struct epoll_event ev = *event;
+
+		ev.events &= ~EPOLLOUT;
+		return real_epoll_ctl(epfd, op, fd, &ev);
+	}
+	return real_epoll_ctl(epfd, op, fd, event);
 }
 
 int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
 	static int (*real_poll)(struct pollfd *, nfds_t, int);
-	bool any_shim = false;
+	short stack_saved[32];
+	short *saved = NULL;
+	bool patched_listener = false;
+	int rc;
 
 	if (!real_poll)
 		real_poll = dlsym(RTLD_NEXT, "poll");
 
-	if (g_in_shim || !fds)
+	if (g_in_shim || !fds || nfds == 0)
 		return real_poll(fds, nfds, timeout);
 
 	for (nfds_t i = 0; i < nfds; i++) {
-		if (fds[i].fd >= 0 && lookup_shim(fds[i].fd, NULL, NULL)) {
-			any_shim = true;
-			break;
-		}
-	}
-	if (!any_shim)
-		return real_poll(fds, nfds, timeout);
+		uint8_t mode;
 
-	int elapsed = 0;
-	for (;;) {
-		int ready = 0;
-		for (nfds_t i = 0; i < nfds; i++) {
-			fds[i].revents = 0;
-			if (fds[i].fd < 0)
-				continue;
-			if (lookup_shim(fds[i].fd, NULL, NULL)) {
-				g_in_shim = 1;
-				int ev = pg_poll_events(fds[i].fd);
-				g_in_shim = 0;
-				if (ev > 0) {
-					short rev = (short)ev &
-						    (fds[i].events | POLLERR | POLLHUP);
-					fds[i].revents = rev;
-					if (rev)
-						ready++;
-				}
-			} else {
-				struct pollfd single = fds[i];
-				if (real_poll(&single, 1, 0) > 0) {
-					fds[i].revents = single.revents;
-					ready++;
-				}
+		if (fds[i].fd >= 0 && (fds[i].events & POLLOUT) &&
+		    lookup_shim_full(fds[i].fd, &mode, NULL, NULL, NULL, NULL) &&
+		    mode == SHIM_MODE_LISTEN_NOTIFY) {
+			if (!saved) {
+				saved = (nfds <= 32) ? stack_saved :
+					malloc(nfds * sizeof(short));
+				if (!saved)
+					break;
+				for (nfds_t j = 0; j < nfds; j++)
+					saved[j] = fds[j].events;
 			}
+			fds[i].events &= ~POLLOUT;
+			patched_listener = true;
 		}
-		if (ready > 0 || timeout == 0 ||
-		    (timeout > 0 && elapsed >= timeout))
-			return ready;
-		usleep(5000);
-		elapsed += 5;
 	}
+
+	rc = real_poll(fds, nfds, timeout);
+
+	if (patched_listener && saved) {
+		for (nfds_t i = 0; i < nfds; i++)
+			fds[i].events = saved[i];
+		if (saved != stack_saved)
+			free(saved);
+	}
+	return rc;
 }
 
 int close(int fd)
 {
-	static int (*real_close)(int);
-	bool was_shim = false;
+	uint8_t mode = SHIM_MODE_RPC;
 
-	if (!real_close)
-		real_close = dlsym(RTLD_NEXT, "close");
-
-	if (!g_in_shim) {
-		pthread_mutex_lock(&g_lock);
-		struct shim_entry *e = find_entry(fd);
-		if (e) {
-			e->active = false;
-			was_shim = true;
-		}
-		pthread_mutex_unlock(&g_lock);
-		if (was_shim) {
+	if (!g_in_shim && remove_entry(fd, &mode)) {
+		if (mode == SHIM_MODE_RPC) {
 			int rc;
-			g_in_shim = 1;
+
+			g_in_shim++;
 			rc = pg_close(fd);
-			g_in_shim = 0;
+			g_in_shim--;
 			return rc;
 		}
+		return get_real_close(fd);
 	}
-	return real_close(fd);
+	return get_real_close(fd);
 }

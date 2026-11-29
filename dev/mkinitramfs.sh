@@ -150,6 +150,7 @@ cd /root
 exec setsid cttyhack /bin/sh
 EOF
 chmod +x "${STAGE_DIR}/init"
+chmod -R go-w "${STAGE_DIR}/bin" "${STAGE_DIR}/sbin" "${STAGE_DIR}/usr" "${STAGE_DIR}/lib" "${STAGE_DIR}/lib64" 2>/dev/null || true
 
 # 6. Pack cpio.gz archive with root ownership (--owner=0:0)
 (

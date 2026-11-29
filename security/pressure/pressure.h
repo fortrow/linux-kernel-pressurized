@@ -18,9 +18,11 @@
 #define PRESSURE_MAX_STRIKES		3
 #define PRESSURE_AUDIT_RING_SIZE	256
 #define PRESSURE_MAX_GROUPS		16
-#define PRESSURE_MAX_POLICY_RULES	256
-#define PRESSURE_MAX_SFW_RULES		256
-#define PRESSURE_MAX_UNIX_RULES		256
+#define PRESSURE_MAX_POLICY_RULES	16384
+#define PRESSURE_MAX_SFW_RULES		2048
+#define PRESSURE_MAX_UNIX_RULES		2048
+#define PRESSURE_MAX_TRANS_RULES	1024
+#define PRESSURE_MAX_BOOT_MANIFEST	4096
 
 /* Violation reason codes for audit & 3-strike SIGKILL */
 enum pressure_violation_reason {
@@ -44,14 +46,26 @@ enum pressure_violation_reason {
 	PVIO_TTY_SPOOF_BLOCKED = 17,
 	PVIO_SESSION_REVOKED = 18,
 	PVIO_USERNS_DENIED = 19,
+	PVIO_PTRACE_BLOCKED = 20,
+	PVIO_MODULE_LOAD_BLOCKED = 21,
+	PVIO_INTEGRITY_MISMATCH = 22,
+	PVIO_BOOT_MANIFEST_DENY = 23,
+	PVIO_MLS_DENY = 24,
 };
+
+/* Runtime-only inode taint set when any REMOTE task creates/writes a file */
+#define PRESSURE_INODE_REMOTE_WRITTEN	(1U << 31)
+#define PRESSURE_XATTR_FLAG_MASK	0x0000ffffU
+
+/* Transition FD ABI modes */
+#define PRESSURE_TRANS_FD_INHERIT	0
+#define PRESSURE_TRANS_FD_CRYPTO	1
+#define PRESSURE_TRANS_FD_POSIX		2
 
 struct pressure_cred_blob {
 	uid_t pub_uid;
 	gid_t pub_gid;
 	u64 kpriv_uid;          /* Secret kernel-only user/daemon ID */
-	u64 kpriv_gid;          /* Secret kernel-only primary group ID */
-	u64 session_pub_id;
 	u64 session_priv_id;    /* Secret kernel-only session ID */
 	u64 seat_kpriv_id;      /* Secret kernel-only physical seat ID */
 	u64 bound_dev_kpriv_id; /* Secret kernel-only login device ID */
@@ -60,49 +74,63 @@ struct pressure_cred_blob {
 	u8 account_type;        /* PRESSURE_ACCT_* */
 	u8 provenance;          /* PRESSURE_PROV_* (sticky across setuid!) */
 	u8 confined;            /* 1 if confined under Pressure rules */
+	u8 pending_fd_mode;     /* Applied in bprm_committing_creds */
+	u8 posix_fd_granted;    /* Explicit POSIX FD ABI grant for interpreters/dev */
+	u16 mls_level;          /* Bell-LaPadula clearance level (s0..s65535) */
+	u64 mls_cats;           /* 64-bit compartment bitmask */
 	char label[32];
 };
 
 struct pressure_task_blob {
 	atomic_t strikes;
 	atomic_t remote_tainted;
-	u64 proc_pub_id;
-	u64 proc_priv_id;
 };
 
 struct pressure_inode_blob {
 	bool initialized;
 	bool is_device;
-	u32 flags;              /* PRESSURE_FILE_* */
+	bool hash_verified;
+	u32 flags;              /* PRESSURE_FILE_* | PRESSURE_INODE_* */
 	u64 obj_pub_id;
-	u64 obj_priv_id;        /* Secret kernel-only inode/device ID */
 	uid_t owner_pub_uid;
 	u64 owner_kpriv_uid;    /* Secret kernel-only owner ID */
+	u64 verified_iversion;
+	s64 verified_mtime_sec;
 	dev_t rdev;
 	u8 dev_class;           /* PDEV_* */
+	u16 mls_min_level;
+	u16 mls_max_level;
+	u64 mls_cats;
+	u8 expected_sha256[32];
 	char label[32];
 };
 
 struct pressure_file_blob {
 	u64 file_pub_id;
-	u64 file_priv_id;
 	u64 opener_kpriv_uid;
 	dev_t claimed_rdev;
 	u8 opener_provenance;
+	/* O(1) lockless per-open-FD decision cache */
+	u64 cached_policy_gen;
+	u32 cached_allow_mask;
+	u8 cached_prov;
 };
 
 struct pressure_sock_blob {
 	u64 sock_pub_id;
-	u64 sock_priv_id;
 	bool is_sfw_worker;
 	bool remote_tainted;
+#ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
 	bool local_proxy;
 	bool local_callback;
 	bool local_callback_relay;
+#endif
 	u16 unix_type;          /* SOCK_STREAM / SOCK_DGRAM / SOCK_SEQPACKET */
 	bool unix_is_pair;      /* Created via socketpair() */
 	bool unix_has_bound;    /* Local AF_UNIX endpoint bound */
 	bool unix_has_peer;     /* Connected to an AF_UNIX peer */
+	u16 owner_mls_level;
+	u64 owner_mls_cats;
 	u64 owner_kpriv_uid;    /* Secret kernel UID of socket creator/owner */
 	u64 owner_session_priv_id; /* Verified session ID of socket creator/owner */
 	char owner_label[32];   /* Subject label of creator/owner */
@@ -117,7 +145,6 @@ struct pressure_user_entry {
 	uid_t pub_uid;
 	gid_t pub_gid;
 	u64 kpriv_uid;
-	u64 kpriv_gid;
 	u8 account_type;
 	char label[32];
 };
@@ -142,8 +169,6 @@ struct pressure_uid_ticket {
 	dev_t bound_ctty_dev;
 	uid_t pub_uid;
 	u64 kpriv_uid;
-	u64 kpriv_gid;
-	u64 session_pub_id;
 	u64 session_priv_id;
 	u64 seat_kpriv_id;
 	u64 bound_dev_kpriv_id;
@@ -176,11 +201,25 @@ struct pressure_dev_entry {
 struct pressure_policy_rule {
 	bool active;
 	u32 action;             /* 1 = allow, 0 = deny */
+	u32 seq;                /* Declaration order for deterministic precedence */
 	char subj_label[32];    /* "*" = wildcard */
 	char obj_label[32];     /* "*" = wildcard */
 	char dev_label[32];     /* "*" = wildcard */
 	u32 event_mask;         /* PEV_* bitmask */
 	u8 max_provenance;      /* Max allowed provenance (LOCAL vs REMOTE) */
+};
+
+/* Declarative execve() domain transition rule */
+struct pressure_transition_rule {
+	bool active;
+	bool set_mls;
+	u8 acct_type;           /* PRESSURE_ACCT_* */
+	u8 fd_mode;             /* PRESSURE_TRANS_FD_* */
+	u16 mls_level;
+	u64 mls_cats;
+	char from_subj[32];     /* exact, prefix*, or "*" */
+	char exe_obj[32];       /* exact obj:... label of executable */
+	char to_subj[32];       /* destination subj:... label */
 };
 
 /* AF_UNIX creation, endpoint & descriptor-transfer policy rule */
@@ -220,6 +259,7 @@ struct pressure_audit_entry {
 extern struct lsm_blob_sizes pressure_blob_sizes;
 extern int pressure_enforce;
 extern int pressure_stage;
+extern int pressure_policy_mode;
 extern pid_t pressure_authd_pid;
 extern struct task_struct *pressure_sfw_kthread;
 
@@ -292,8 +332,9 @@ void __init pressure_ident_policy_init(void);
 int pressure_register_user(uid_t pub_uid, gid_t pub_gid, u8 acct_type,
 			   const char *label);
 bool pressure_lookup_user_kpriv(uid_t pub_uid, u64 *kpriv_uid_out,
-				u64 *kpriv_gid_out, u8 *acct_type_out,
-				char *label_out);
+				u8 *acct_type_out, char *label_out);
+u64 pressure_get_or_mint_subj_kpriv(uid_t pub_uid, gid_t pub_gid, u8 acct_type,
+				    const char *label);
 int pressure_issue_uid_ticket(pid_t target_pid, uid_t pub_uid, u8 provenance,
 			      dev_t tty_dev, const char *override_label,
 			      u32 ttl_sec);
@@ -305,7 +346,10 @@ bool pressure_get_verified_session_dev(struct task_struct *tsk,
 				       const struct cred *cred,
 				       char *dev_lbl_out, size_t sz);
 void pressure_get_unix_session_dev(const struct cred *cred, char *out, size_t sz);
+#ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
 bool pressure_get_proxy_session_dev(const struct cred *cred, char *out, size_t sz, bool established);
+#endif
+bool pressure_posix_fd_allowed(const struct cred *cred);
 bool pressure_session_is_active(u64 session_priv_id);
 
 struct pressure_dev_entry *pressure_get_or_create_chrblk_dev(dev_t rdev,
@@ -316,12 +360,19 @@ int pressure_configure_dev_label(bool is_netdev, dev_t rdev,
 int pressure_add_policy_rule(u32 action, const char *subj, const char *obj,
 			     const char *dev, u32 ev_mask, u8 max_prov);
 void pressure_flush_policy_rules(void);
-bool pressure_posix_fd_allowed(const struct cred *cred);
 bool pressure_eval_exact_local_rule(const char *subject, const char *object,
 			       const char *device, u32 event);
 bool pressure_eval_policy_rule(const char *subj, const char *obj,
 			       const char *dev, u32 ev_bit, u8 prov,
 			       bool *matched);
+int pressure_add_transition_rule(const char *from_subj, const char *exe_obj,
+				 const char *to_subj, u8 acct_type, u8 fd_mode,
+				 bool set_mls, u16 mls_level, u64 mls_cats);
+void pressure_flush_transition_rules(void);
+bool pressure_lookup_transition(const char *from_subj, const char *exe_obj,
+				struct pressure_transition_rule *out);
+int pressure_format_transitions(struct seq_file *m, void *v);
+
 int pressure_unix_add_rule(u32 action, const char *subj, u16 sock_type,
 			   u32 op_mask, const char *endpoint, const char *peer,
 			   const char *dev_lbl, u8 max_prov, const char *exe);
@@ -337,6 +388,24 @@ int pressure_claim_dev_file(struct inode *inode, struct pressure_file_blob *fb);
 void pressure_release_dev_file(struct pressure_file_blob *fb);
 void pressure_refresh_inode_xattr(struct dentry *dentry, struct inode *inode);
 
+/* integrity_mls.c: SHA-256 file integrity, Boot Manifest, Policy Modes & MLS */
+int pressure_verify_file_integrity(struct file *file);
+void pressure_invalidate_inode_integrity(struct inode *inode);
+int pressure_check_mls_inode(const struct cred *cred,
+			     const struct pressure_inode_blob *ib, u32 ev_bit);
+int pressure_check_mls_unix(const struct cred *cred,
+			    const struct pressure_sock_blob *peer_sb,
+			    u32 op_bit);
+int pressure_boot_manifest_check(const struct cred *cred,
+				 const char *target_label, u32 ev_bit);
+int pressure_boot_manifest_set_mode(int mode);
+int pressure_boot_manifest_get_mode(void);
+void pressure_boot_manifest_flush(void);
+int pressure_boot_manifest_add_rule(const char *exe_lbl,
+				    const char *target_lbl, u32 ev_mask);
+int pressure_format_boot_manifest(struct seq_file *m, void *v);
+const char *pressure_mode_str(int mode);
+
 /* Transactional policy reload & readiness generation counter */
 int pressure_txn_begin(void);
 int pressure_txn_prepare(void);
@@ -349,9 +418,22 @@ u64 pressure_get_policy_gen(void);
 void pressure_bump_policy_gen_if_not_txn(void);
 
 /* sfw firewall & exported broker hooks */
+struct pressure_sfw_principal {
+	u64 kpriv_uid;
+	u64 session_priv_id;
+	u32 pub_uid;
+	char subj_label[32];
+};
+
 int pressure_sfw_add_rule(const struct sfw_firewall_rule *rule);
 void pressure_sfw_flush_rules(void);
 int pressure_register_sfw_worker(struct task_struct *worker);
+void pressure_sfw_get_principal(struct task_struct *peer_task,
+				const struct cred *peer_cred,
+				struct pressure_sfw_principal *out);
+bool pressure_sfw_principal_valid_match(const struct pressure_sfw_principal *owner,
+					struct task_struct *peer_task,
+					const struct cred *peer_cred);
 int pressure_sfw_authorize(struct task_struct *peer_task,
 			   const struct cred *peer_cred, u32 dir,
 			   __be32 ipv4_addr, u16 host_port,
@@ -361,6 +443,7 @@ int pressure_sfw_authorize6(struct task_struct *peer_task,
 			    const struct in6_addr *ipv6_addr, u16 host_port,
 			    const char *ifname, u64 sock_pub_id);
 void pressure_taint_task_remote(struct task_struct *peer_task);
+void pressure_taint_unix_sock_remote(struct socket *sock);
 
 /* Audit ring helpers for securityfs.c */
 int pressure_format_users(struct seq_file *m, void *v);

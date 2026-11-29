@@ -1,318 +1,198 @@
-# 05 — `sure` Administration CLI & Declarative `.pr` Policy Language
+# 05 — `sure` Administration CLI, Policy Generators & Declarative `.pr` Language
 
-**`sure`** ([userspace/sure/sure.c](../userspace/sure/sure.c), [policy_parser.h](../userspace/sure/policy_parser.h), [policy_parser.c](../userspace/sure/policy_parser.c)) is the reporting, labeling, audit inspection, and declarative policy compiler/loader for Pressure and `sfw`.
+**`sure`** ([sure.c](../userspace/sure/sure.c), [policy_parser.c](../userspace/sure/policy_parser.c), [sure_generate.c](../userspace/sure/sure_generate.c), [sure_sha256.h](../userspace/sure/sure_sha256.h)) is the reporting, audit search, two-phase policy compiler/loader, and automated binary/runtime policy generator for Pressure and `sfw`.
 
 ---
 
-## 1. `sure` CLI Subcommands
+## 1. `sure` CLI Reference
 
 ```bash
-# Kernel status, stage (PRELOGIN/POSTLOGIN), and registered accounts (secret kpriv_uids redacted)
+# Status (enforce, mode, stage, boot_manifest, policy_gen), readiness, and audit
 sure status
-
-# Security violation summary + 3-strike SIGKILL audit log
+sure ready [--require-sfw]
 sure report
 sure audit
+sure search [--comm NAME] [--pid PID] [--ppid PID] [--tid TID] [--pub_uid UID] \
+            [--subject LABEL] [--device LABEL] [--prov STAGE] [--reason REASON] \
+            [--action ACTION] [--file PATH|-]
 
-# List cryptographic /dev (major:minor) and net_device (ifindex) table
+# Policy mode & headless boot sealing
+sure mode <minimum | targeted | strict | mls>
+sure seal-boot
+
+# Validate (dry-run), transactionally load (two-phase commit), or rollback .pr policies
+sure check <policy.pr>
+sure load  <policy.pr>
+sure rollback
+
+# Automated production policy generators (Phase 4)
+sure analyze-elf  <binary>        [--subject subj:...] [--pin-sha256] [--out app.pr]
+sure scan-runtime <path_or_dir>   [--subject subj:...] [--pin-sha256] [--out app.pr]
+sure import-fc    <file_contexts> [--root /]           [--pin-sha256] [--out fc.pr]
+sure boot-dump    [--input /sys/kernel/security/pressure/boot_manifest] [--out golden_boot.pr]
+
+# Imperative labeling & rule inspection
 sure devices
-
-# Imperatively update a /dev node or network interface label/class/provenance/max_sessions
-sure dev-label /dev/tty1 dev:seat_tty 1 local 1
-sure dev-label eth0 dev:net_ext 6 remote 0
-
-# Imperatively tag a file or directory (writes security.pressure xattr + pins kernel inode blob)
-sure file-label /etc/pam.d/pressure-login obj:pam_cfg --local-only
-sure file-label /home/alice subj:user_alice --local-only --user-private 1491580430
-sure file-label /etc/pressure/auth.vault obj:authd_vault --vault
-
-# Imperatively inspect, add, or flush 6-tuple event policy rules
-sure policy list
-sure policy flush
-sure policy add deny subj:web_php obj:local_cfg * 0x1fff 2
-
-# Validate (dry-run), transactionally load (with automatic rollback), or check admission readiness
-sure load  /usr/share/pressure/policies/server.pr
-sure ready --require-sfw
+sure dev-label <dev_path_or_netif> <label> <class_id> <local|remote> <max_sessions>
+sure file-label <path> <label> [--local-only] [--user-private <uid>] [--vault] \
+                [--sha256 <auto|64-hex>] [--mls <sN[-sM][:cats]>]
+sure policy list | sure policy flush
+sure policy add <allow|deny> <subj_lbl> <obj_lbl> <dev_lbl> <ev_hex> <max_prov>
 ```
 
 ---
 
-## 2. Declarative `.pr` Policy Language Specification
+## 2. Production Policy Generation Suite (`sure_generate.c`)
 
-Implemented in [policy_parser.c](../userspace/sure/policy_parser.c) (~1,170 lines), `.pr` files allow administrators to express device confinement, file labels, 6-tuple event rules, dual-stack `sfw` socket rules, 5-chain packet rules, and NAT44/NAT66 rules in a single human-readable, pre-validated configuration file.
+Local developers run [`developer.pr`](../userspace/policies/developer.pr) (`targeted` mode) so local builds, compilers, and interpreters run without manual labeling. For production TrimOS deployments, `sure` synthesizes binary-by-binary and runtime-by-runtime `.pr` policies:
 
-### 2.1 Two-Phase Compilation, Pre-Flight & Transactional Kernel Rollback
-1. **Phase 1 (`sure check` & `sure load`)**: Parses statements, expands `$VARIABLES`, resolves `include` files (up to depth `8`), validates all keywords, label lengths (`< 32`), event names, port ranges (`0..65535`, `min <= max`), and IPv4/IPv6 addresses/CIDRs (`inet_pton`), compiling into an in-memory `struct pr_compiled_op` array. Any syntax or semantic error prints an exact `file:line` diagnostic and exits non-zero **before touching kernel state**.
-2. **Phase 2 (`sure load` only — Pre-Flight + Kernel Snapshot Transaction)**:
-   - Verifies `/proc/pressure_sfw/chains` exists if packet/NAT rules are used, and checks that all non-`optional` `device`, `netdev` (`/sys/class/net/<ifname>`), and `file` targets exist before opening a transaction.
-   - Writes `"begin\n"` to `/sys/kernel/security/pressure/txn` and (when `sfw.ko` is loaded) `/proc/pressure_sfw/txn` **before any policy edits**. If `"begin"` fails (`-EBUSY` concurrent loader or unavailable `txn`), `sure load` stops immediately with exit code `1` without modifying active policy.
-   - Applies operations sequentially, then runs two-phase **`"prepare\n"` $\rightarrow$ `"commit\n"`** across both subsystems.
-   - If any apply or `prepare` step fails, `sure load` checks all xattr and `"abort\n"` rollback return codes:
-     - **Exit `0`**: Clean commit (`policy_gen` & `sfw_policy_gen` incremented; `txn_degraded` cleared).
-     - **Exit `1`**: Clean rollback completed; previous active policy is preserved.
-     - **Exit `2`**: Partial cross-subsystem commit or rollback error; latches `txn_degraded=1` in the kernel so `sure ready` blocks service admission until a clean recovery `sure load` succeeds.
+### 2.1 `sure analyze-elf` — ELF64 Library Closure & Symbol Capability Inference
+Parses native ELF64 binaries directly via `<elf.h>` (including static C/Rust and Go binaries via `.gopclntab` / `.go.buildinfo`):
+- Extracts `PT_INTERP`, `DT_RPATH` / `DT_RUNPATH` (including `$ORIGIN`), and transitive `DT_NEEDED` shared libraries across system library directories.
+- Inspects `.dynsym`, `.symtab`, and Go function tables to infer whether the binary legitimately imports `execve`/`posix_spawn`/`os/exec`, `socket`/`connect`/`bind`, `socketpair`/`pipe`, `dlopen`, JIT/FFI (`ffi_prep_closure`, `JNI_CreateJavaVM`, `v8::Isolate`), or `setuid`.
+- Emits a self-contained `.pr` policy with optional SHA-256 pinning (`--pin-sha256`), an `execve` `transition` rule, exact `.so` `open, read, mmap_exec` grants, `mux.sock` access only if networking symbols exist, and `deny ... events { exec } max_prov auth_local` when no process-spawning symbols exist.
 
-### 2.2 Lexical Rules, Variables & Includes
-- **Comments**: `#` through end-of-line.
-- **Statements**: Whitespace-insensitive, multi-line supported, terminated by `;`.
-- **Variables (`define`)**:
-  ```text
-  define $LAN4    = 10.10.0.0/24;
-  define $LAN6    = fd00:10::/64;
-  define $WAN6_GW = fd00:20::1/128;
-  ```
-  Variables expand both standalone (`$LAN6`) and inline inside composite tokens.
-- **Includes (`include`)**:
-  ```text
-  include "common-devices.pr";
-  ```
-  Relative paths resolve relative to the directory containing the current `.pr` file.
+### 2.2 `sure scan-runtime` — Multi-Language Script & Archive Hardening
+Scans single files, `.jar`/`.war`/`.phar` archives, `.class` bytecode (`0xCAFEBABE`), or entire application directories across nine runtime ecosystems:
+
+| Language / Runtime | Extensions / Formats | Inferred Capabilities & Automatic Hard-Stops |
+| :--- | :--- | :--- |
+| **PHP (`php`, `php-fpm`)** | `.php`, `.phtml`, `.phar`, `.inc`, `<?php` | Scans `exec`/`shell_exec`/`system`/`passthru`/`popen`/`proc_open`/`pcntl_exec`, `eval`/`unserialize`/`phar://`, `FFI::cdef`/`opcache_compile_file` (`anon_jit`), and `PDO`/`mysqli`/`curl_init`/`fsockopen`/`stream_socket_*`. Blocks `exec` even at `auth_local` if shell functions are unused, always blocks `REMOTE` `exec`, scopes FastCGI `/run/php-fpm/*.sock`, and pins script SHA-256. |
+| **Java / JVM (`java`)** | `.jar`, `.war`, `.class` | Inspects archive entries & `.class` constant pools for `ProcessBuilder`/`Runtime.exec`, `javax/naming/*` (**Log4Shell / Java4Shell** JNDI lookups), `ObjectInputStream`, `URLClassLoader`, `loadLibrary`/Panama FFI, and `Socket`/`HttpClient`/`io.netty`. Grants `anon_jit` + `posix_fd`, blocks `REMOTE` `exec`, and **automatically emits IPv4 + IPv6 `sfw_socket deny connect` rules on LDAP/LDAPS/RMI ports `389`, `636`, `1099`, and `1389`**. |
+| **Python (`python3`)** | `.py`, `.pyw`, `#!.*python` | Scans `subprocess`/`os.system`/`os.exec*`/`pty.spawn`, `ctypes`/`cffi` (`anon_jit`), `asyncio`/`socket`/`urllib`/`requests`/`fastapi`/`django`, and `pickle.loads`/`yaml.load`. |
+| **JS / TS (`node`, `deno`, `bun`)** | `.js`, `.mjs`, `.cjs`, `.ts` | Scans `child_process`/`Deno.Command`/`Bun.spawn`, `net`/`http`/`https`/`fetch`/`dgram`, `.node` addons/`process.dlopen`, and `eval`/`vm.runIn`; grants V8/JSC `anon_jit` + `socketpair` while blocking `REMOTE` `exec`. |
+| **Ruby (`ruby`)** | `.rb`, `.ru` | Scans `Open3`/`IO.popen`/`Kernel.system`, `Fiddle`/`FFI` (`anon_jit`), `TCPSocket`/`net/http`/`puma`/`rails`, and `Marshal.load`. |
+| **Perl (`perl`)** | `.pl`, `.pm` | Scans `system`/`IPC::Open*`/`qx`, `XSLoader`/`DynaLoader`, and `IO::Socket`/`LWP`. |
+| **Lua / LuaJIT (`lua`, `luajit`)** | `.lua` | Scans `os.execute`/`io.popen`, `ffi.cdef`/`ffi.load`, and `socket`/`ngx.`; grants `anon_jit` for LuaJIT. |
+| **.NET (`dotnet`)** | `.dll` (PE/CIL) | Scans `System.Diagnostics.Process` and `System.Net.Sockets`/`Http`; grants CoreCLR `anon_jit` + `posix_fd`. |
+| **POSIX Shell / Bash / Zsh** | `.sh`, `.bash`, `.zsh`, `#!/bin/sh` | Parses pipelines/command invocations, resolves external binaries in `/bin`, `/usr/bin`, `/sbin`, `/usr/sbin`, labels each discovered command (`obj:cmd_*`), allows `exec` only on that explicit command set at `auth_local`, and blocks `REMOTE` `exec`. |
+
+### 2.3 `sure import-fc` & `sure boot-dump`
+- **`sure import-fc`**: Reads standard SELinux `file_contexts` regex entries (`user:role:type:mls`), walks matching paths under `--root`, maps types to `obj:se_<type>` and SELinux MLS ranges (`s1:c0,c2`, `s0-s2:c0.c7`) to Pressure v2 `mls` attributes, and optionally pins SHA-256 hashes.
+- **`sure boot-dump`**: Exports recorded `/sys/kernel/security/pressure/boot_manifest` access edges (`boot_allow exe ... target ... events 0x...;` + `boot_graph_sha256`) into an enforceable golden boot `.pr` file (`set boot_manifest enforce;`).
 
 ---
 
-### 2.3 Complete Statement Grammar
+## 3. Declarative `.pr` Policy Language Specification
 
-#### Enforcement & Policy Reset
+Implemented in [policy_parser.c](../userspace/sure/policy_parser.c) (`MAX_STMTS = 16384`, `MAX_VARS = 256`), `.pr` policies compile in memory (`sure check`) and apply via a two-phase kernel transaction (`sure load`: `txn begin` $\rightarrow$ staging writes $\rightarrow$ `txn prepare` $\rightarrow$ `txn commit` $\rightarrow$ deferred `stage boot_sealed`, with full v1/v2 xattr backup and rollback on failure).
+
+### 3.1 Global Settings, Modes & Boot Sealing
 ```text
 set enforce <on | off | 1 | 0>;
+set mode <minimum | targeted | strict | mls>;
+set boot_manifest <off | record | enforce>;
+set stage boot_sealed;   # Applied atomically AFTER txn commit!
 policy flush;
 ```
 
-#### `/dev` Character/Block & Network Device Confinement
+### 3.2 Devices & Network Interfaces
 ```text
 device <path_or_maj:min>
-    label <label>
+    label <dev_label>
     class <pseudo_safe | seat_tty | seat_input | storage_blk | pty | net_lo | net_ext | other_chr>
     [origin <local | remote>]
     [max_sessions <0..65535>]
     [optional];
 
 netdev <ifname>
-    label <label>
+    label <dev_label>
     class <net_lo | net_ext>
     [origin <local | remote>]
     [max_sessions <0..65535>]
     [optional];
 ```
-- Adding `optional` skips missing hardware nodes gracefully during `sure load` (ideal for portable workstation/server profiles), whereas omitting `optional` fails hard if the device is absent.
 
-#### File & Directory Hard-Stop Labeling
+### 3.3 v1 & v2 File Labeling (SHA-256 Integrity & 64-Bit MLS)
 ```text
 file <path>
-    label <label>
-    [flags { local_only, user_private, vault, protected }]
+    label <obj_label>
+    [flags { local_only, user_private, vault, protected, hash_pinned, mls_tagged }]
     [owner <pub_uid>]
+    [sha256 <64-char-hex | auto>]
+    [mls <sMin[-sMax][:cats_hex_or_c0,c2_or_c0.c7]>]
     [optional];
 ```
-- Adding `protected` makes unmatched access to that file/directory (and newly instantiated children inside a `protected` directory) **default-deny** in enforcing mode across `open`, `read`, `write`, `ioctl`, `inode_create`, `mkdir`, `symlink`, `link`, `unlink`, `rmdir`, `rename`, `setattr`/`truncate`, `mmap_file`, and `file_mprotect`.
+- `sha256 auto` hashes the file during `sure load` and writes `struct pressure_xattr_disk_v2` (`PRS2`) plus immediate in-memory kernel inode pinning via `/sys/kernel/security/pressure/label_path`.
+- `mls` supports both hex compartment masks (`s2:0x5`, `s1-s3:0xff`) and SELinux category syntax (`"s1:c0,c2"`, `"s2:c0.c7"`).
 
-#### 6-Tuple Subject / Object / Device / Event / Provenance Rules
+### 3.4 Declarative `execve` Domain Transitions
+```text
+transition flush;
+
+transition [subject <from_subj | prefix* | *>]
+    exec <exact_obj_label> -> <target_subj_label>
+    [type <daemon | system | human>]
+    [fd_crypto <on | posix | inherit>]
+    [mls <sLevel[:cats]>];
+```
+
+### 3.5 Boot Access Manifest Rules
+```text
+boot_manifest flush;
+boot_manifest mode <off | record | enforce>;
+
+boot_allow exe <exe_obj_label | *>
+    target <obj_or_dev_or_sock_label | *>
+    events <0xHEX | { open, read, exec, ... }>;
+```
+
+### 3.6 6-Tuple Event Rules (Including `anon_jit` & `posix_fd`)
 ```text
 <allow | deny>
     subject <subj_label | prefix* | *>
     object <obj_label | *>
     [device <dev_label | *>]
     events { open, read, write, ioctl, mknod, exec, mmap_exec, mmap_write,
-             setuid, sock_bind, sock_connect, sock_send, sock_recv, login, all }
+             setuid, sock_bind, sock_connect, sock_send, sock_recv, login,
+             anon_jit, posix_fd, all }
     max_prov <prelogin_local | auth_local | remote>;
 ```
-- For regular files and protected directories, `device` matches the caller's **live, kernel-verified controlling terminal/session label** (e.g., `dev:console_tty1` for `/dev/tty1`, `dev:seat_tty` for `/dev/tty2+`, `dev:serial_tty` for `/dev/ttyS*`, `dev:pty` for local PTYs, `dev:service` for daemons, or `dev:none` for unauthenticated/SSH/detached/revoked/expired sessions).
-- Write-capable `MAP_SHARED | PROT_WRITE` mappings require `mmap_write` in addition to `write`, preventing interactive sessions from establishing unrevocable shared write mappings across logout unless explicitly permitted.
+*(Note: Wildcard `events { all }` intentionally excludes `anon_jit`, `posix_fd`, and desktop-only proxy/userns bits so JIT memory and POSIX FD mode are never granted accidentally.)*
 
-#### `AF_UNIX` Socket Creation, Endpoint & Descriptor-Transfer Rules
+### 3.7 `AF_UNIX`, Subject-Scoped `sfw_socket`, 5-Chain & NAT Rules
 ```text
+# AF_UNIX IPC & socketpair rules (pair:subj:* matches anonymous socketpairs)
 unix_socket flush;
-
 unix_socket <allow | deny>
     [subject <subj_label | prefix* | *>]
     [executable <exact_obj_label>]
     [type <stream | dgram | seqpacket | any | *>]
     ops { create, socketpair, bind, connect, send, recv, pass_fd, all }
-    [endpoint <- | /abs/path | /prefix/* | @abstract | @prefix* | pair:* | *>]
+    [endpoint <- | /abs/path | /prefix/* | @abstract | pair:* | *>]
     [peer <peer_label | prefix* | *>]
     [device <dev_label | *>]
     max_prov <prelogin_local | auth_local | remote>;
-```
-- **Default-Deny in Enforcing Mode**: When `enforce = 1`, `socket(AF_UNIX, ...)` and `socketpair(AF_UNIX, ...)` are denied (`-EACCES`, `UNIX_SOCKET_POLICY_DENY`) unless matched by an explicit `unix_socket allow` rule for the subject, socket type, and provenance.
-- **Separation of Creation vs. Endpoint Access**: A creation-only rule (`ops { create } endpoint -`) NEVER matches `bind`, `connect`, `send`, `recv`, or `pass_fd` operations. Endpoint operations require an explicit `endpoint` (rejected at `sure check` time if `-`).
-- **Descriptors Passed (`SCM_RIGHTS`) or Inherited**: Receiving an `AF_UNIX` FD via `SCM_RIGHTS` (`file_receive`) or using a cross-subject inherited `AF_UNIX` FD (`file_fd_lookup`) requires explicit `pass_fd` authorization for that socket's canonical endpoint and peer.
-- **Executable scope** adds an exact match on the calling process's executable inode label. For example, use `executable obj:chatgpt_exec` with a labeled binary to scope a socket-pair grant. The subject, device, endpoint, peer, and provenance checks still apply. The scoped rule format requires an updated kernel and `sure`.
-- **Detached tty1 helpers** can use `device dev:tty1_helper` for local stream sockets. Pressure verifies the inherited session grant and the original leader's live controlling tty1. The rule requires an exact subject and executable, `auth_local` provenance, and either socket creation or same-subject anonymous socket-pair operations. The loopback proxy rule below can also use this device context.
 
-#### POSIX descriptor ABI for a local desktop session
-
-An exact login rule can select conventional POSIX descriptor numbering
-for a verified local human session. Bash requires this ABI for fixed
-descriptor redirects and ordinary descriptor probes.
-
-```text
-allow subject subj:user_desktop object obj:posix_fd_abi device dev:console_tty1 events { login } max_prov auth_local;
-```
-
-Pressure evaluates the exact subject, reserved object, live device
-label, login event, and local provenance when consuming the UID ticket.
-The ABI is inherited with the session's file table. Existing tokenized
-file tables are kept as-is. File authorization, AF_UNIX checks, and
-session revocation still apply. Sessions without an exact matching
-allow use descriptor tokens.
-
-#### Session-Scoped Loopback Proxy
-
-A static application can use a supervised SFW CONNECT gateway with an
-explicit `local_proxy` rule:
-
-```text
-allow subject subj:user_desktop object obj:chatgpt_helper device dev:tty1_helper events { local_proxy } max_prov auth_local;
-```
-
-Use an exact subject and executable object, `dev:console_tty1` or
-`dev:tty1_helper`, and `auth_local`. The rule authorizes only an IPv4 TCP
-client connection to `127.0.0.1:18443` in the initial network namespace.
-It requires a live session and rechecks the executable and session on
-socket I/O. Receiving from the gateway marks the caller as remotely tainted.
-An established tunnel can continue under the same verified session, while
-creation and connection still require local provenance. This grant alone
-does not authorize bind or listen. The socket cannot be received through
-`SCM_RIGHTS`. Start the trusted gateway
-before enabling enforcement and configure its upstream allowlist separately.
-
-The separate `local_callback` event uses the same exact-label and
-authenticated tty1 requirements. On a socket created with `local_proxy`,
-it authorizes a TCP listener at `127.0.0.1:1455`. Accepted connections
-inherit the listener's session and require the callback grant for descriptor
-lookup and I/O. Receiving callback data marks the caller as remotely tainted.
-
-Use `local_callback_relay` on the trusted adapter executable to grant an
-IPv4 TCP client connection to `127.0.0.1:1455`. It requires a separate
-exact authenticated tty1 rule. A relay socket cannot bind or listen.
-An executable with both a proxy rule and a relay rule creates proxy
-sockets. Assign the relay to its own executable label.
-
-#### Dual-Stack `AF_UNIX` `sfw` Socket Worker Rules
-```text
+# Dual-stack subject-scoped sfw capability-broker rules
 sfw_socket flush;
-
 sfw_socket <allow | deny> <any | bind | connect | send | recv>
+    [subject <subj_label | prefix* | *>]
     [uid <pub_uid | 0 | *>]
     dst <ipv4_cidr | ipv6_cidr | *>
     [ports <port | pmin-pmax | *>]
     [dev <dev_label_or_ifname | *>]
     max_prov <prelogin_local | auth_local | remote>;
-```
-- IPv4 CIDRs (e.g. `127.0.0.0/8`, `192.168.1.0/24`) automatically convert prefix lengths into dotted netmasks for `/sys/kernel/security/pressure/sfw_rules`.
-- IPv6 CIDRs (e.g. `::1/128`, `2001:db8::/64`, `::/0`) automatically emit `inet6 ...` rules.
 
-#### Dual-Stack 5-Chain Stateful Packet Rules
-```text
+# Dual-stack 5-chain stateful packet & NAT44/NAT66 rules
 sfw_chain flush;
-sfw_chain policy <prerouting | input | forward | output | postrouting> <accept | allow | drop>;
+sfw_chain policy <prerouting | input | forward | output | postrouting> <accept | drop>;
+sfw_chain <allow | drop> <chain> [proto <tcp|udp|icmp|icmpv6|all>] [in <dev|*>] [out <dev|*>] \
+    [src <cidr|*>] [dst <cidr|*>] [dports <pmin-pmax|*>] [state <any|new|established>];
 
-sfw_chain <allow | accept | drop> <prerouting | input | forward | output | postrouting>
-    [proto <tcp | udp | icmp | icmpv6 | all>]
-    [in <ifname_or_dev_label | *>]
-    [out <ifname_or_dev_label | *>]
-    [src <ipv4_cidr | ipv6_cidr | *>]
-    [dst <ipv4_cidr | ipv6_cidr | *>]
-    [dports <port | pmin-pmax | *>]
-    [state <any | new | established>];
-```
-- Rules with `src *` and `dst *` compile with `family = 0` (`any`), matching both IPv4 and IPv6 traffic simultaneously; rules specifying IPv4 or IPv6 CIDRs enforce family consistency between `src` and `dst`.
-
-#### Dual-Stack Stateful NAT (`MASQUERADE`, `SNAT`, `DNAT` Port-Forwarding)
-```text
 sfw_nat flush;
-
-# Dynamic outgoing interface IP selection (NAT44 & NAT66)
-sfw_nat masquerade out <out_dev> src <ipv4_cidr | ipv6_cidr>;
-
-# Static source NAT (NAT44 & NAT66)
-sfw_nat snat [proto <tcp | udp | all>] out <out_dev> src <cidr> to <snat_ip>;
-
-# Destination NAT / Port-Forwarding (IPv4 ip:port or bracketed IPv6 [ip6]:port)
-sfw_nat dnat [proto <tcp | udp | all>] [in <in_dev | *>] [dst <cidr | *>] dport <port> to <ip4>:<port>;
-sfw_nat dnat [proto <tcp | udp | all>] [in <in_dev | *>] [dst <cidr | *>] dport <port> to [<ip6>]:<port>;
+sfw_nat masquerade out <out_dev> src <ipv4_or_ipv6_cidr>;
+sfw_nat snat [proto <tcp|udp|all>] out <out_dev> src <cidr> to <snat_ip>;
+sfw_nat dnat [proto <tcp|udp|all>] [in <dev|*>] [dst <cidr|*>] dport <port> to <ip4:port | [ip6]:port>;
 ```
 
 ---
 
-A detached application helper that needs to inspect its own POSIX descriptors
-requires a separate `proc_self_fd` rule. Use exact subject and executable labels
-with an authenticated tty1 context.
+## 4. Bundled Policy Profiles (`userspace/policies/`)
 
-```pressure
-allow subject subj:user_desktop object obj:chatgpt_exec device dev:tty1_helper events { proc_self_fd } max_prov auth_local;
-```
-
-## 3. Bundled Reference Policy Profiles
-
-Installed into `/usr/share/pressure/policies/` inside the initramfs and `dev/shared/policies/`:
-- **[server.pr](../userspace/policies/server.pr)** — Dual-stack server & NAT44/NAT66 gateway profile: confines `subj:web_php` workers against TTYs, block storage, `exec`, `mmap_exec`, `mknod`, and `setuid`; sets `forward` default policy to `drop`; enables stateful `established` return traffic plus live IPv4 and IPv6 `masquerade` and `dnat` port-forwarding.
-
-### Search Pressure audit events
-
-Use exact filters together to narrow the audit to a command, PID, parent
-PID, public UID, reason, or action. Results retain the raw audit fields.
-The live search reads the kernel's retained audit ring using its existing
-permissions. Use a saved report to search after a reboot.
-
-```sh
-sure search --comm wget --action SIGKILL
-sure search --ppid 115 --reason UNIX_SOCKET_POLICY_DENY
-sure search --pid 172 --tid 372
-sure search --subject subj:user_routeradmin --device dev:console_tty1 --prov AUTH_LOCAL
-sure search --file desktop-serial.log --comm bash
-```
-
-Audit records report `pid` for the process and `tid` for the thread
-that triggered the denial. `comm` names that thread. The recorded
-provenance includes any remote taint applied to the thread.
-
-Use `--file -` for standard input. Search exits with 0 for matching
-events, 1 for zero matches, and 2 for usage or I/O errors.
-
-### Draft a policy interactively
-
-Run `press auto` and enter the sequence number from `sure search`. To
-save a draft or use a captured audit, specify the sequence explicitly.
-
-```sh
-press auto --seq 3 --file desktop-serial.log > candidate.pr
-sure check candidate.pr
-```
-
-Drafts cover authenticated local object-policy, AF_UNIX, registered
-device-policy, and SFW socket denials.
-Object-policy records supply the object label and the recorded event
-bits. Current kernels also record the subject and verified device
-used in the policy decision. `press auto` reuses those exact labels.
-Older object records prompt for the missing labels. An event with
-`dev:none` or remote provenance yields no draft.
-
-Current AF_UNIX creation, socketpair, bind, connect, send, and receive
-records include the operation and the subject and device evaluated by
-the kernel. The draft uses the recorded endpoint and peer when the
-hook knows both. When a check runs before the peer is established,
-enter the exact peer label from independent evidence. Legacy records
-still prompt for details when those details can be verified. Creation
-rules use `endpoint -`. Bind rules omit the peer. Descriptor-transfer
-drafts require independently verified evidence.
-
-For a registered device denial, confirm the device identity and one
-operation. This can draft a discretionary rule for the recorded
-device label. Seat and identity hard-stops still apply.
-
-For SFW, the draft preserves the recorded public UID, direction, and
-port. Verify the device label against the recorded interface. IPv4
-uses the recorded address as a /32. IPv6 requires the full address
-from independent evidence because the audit stores only its low 32
-bits. The rule uses a /128. Use `sure devices` to verify the interface
-mapping and confirm that the UID still belongs to the intended account
-when working from a saved log. UID 0 and unspecified addresses or
-ports produce no draft. Direct IP socket blocks and other hard-stops
-require diagnosis and produce no allow rule.
-
-Verify the real subject and device labels before entering them. Prompts
-go to standard error and the draft goes to standard output. Review rule
-ordering in the destination profile before applying a draft. The
-command leaves the running policy unchanged.
+| Policy File | Target Environment | Summary |
+| :--- | :--- | :--- |
+| **[interpreters.pr](../userspace/policies/interpreters.pr)** | Base runtime include | Unblocks TrimOS UEFI/package install scripts and confines `sh`/`bash`/`zsh`, **PHP** (`php`, `php-fpm`, OPcache JIT), **Java/JVM**, **Python 3**, **Node/Deno/Bun**, **Ruby**, **Perl**, **Lua/LuaJIT**, and **.NET**, blocking `REMOTE` `exec`/`mknod`/`setuid`. |
+| **[server.pr](../userspace/policies/server.pr)** | Production / Cloud Server (`PRESSURE_PROFILE=server`) | Includes `interpreters.pr`, configures automatic post-boot `transition` rules for `sshd`, `nginx`, and `php-fpm`, blocks Java4Shell JNDI ports (`389/636/1099/1389`), sets `forward` default-drop, and supports headless `set stage boot_sealed;`. |
+| **[developer.pr](../userspace/policies/developer.pr)** | Local Developer Workstation / VM | Runs `set mode targeted;` + `interpreters.pr`; grants `AUTH_LOCAL` `subj:user_*` sessions smooth `posix_fd`, `anon_jit`, local `AF_UNIX` sockets (`/tmp/*`, `/run/user/*`, `pair:*`), and dev ports while keeping `REMOTE`-tainted processes hard-stopped. |
+| **[desktop.pr](../userspace/policies/desktop.pr)** | Interactive Physical Desktop (`PRESSURE_PROFILE=desktop`) | Configures verified `/dev/tty1` (`dev:console_tty1`) desktop login with POSIX FD ABI, local JIT, and `interpreters.pr`. |

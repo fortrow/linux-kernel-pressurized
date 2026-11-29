@@ -59,6 +59,7 @@ static int authd_rpc(const struct authd_request *req, struct authd_response *res
 	return resp->status;
 }
 
+#ifdef PRESSURE_BUILD_DESKTOP
 #define DESKTOP_SESSION_HOOK "/usr/libexec/trimos-browser-session"
 
 static pid_t start_desktop_hook(pid_t leader, uid_t uid)
@@ -99,6 +100,7 @@ out:
 	close(query.pidfd);
 	return hook;
 }
+#endif /* PRESSURE_BUILD_DESKTOP */
 
 static int pam_static_conv(int num_msg, const struct pam_message **msg,
 			   struct pam_response **resp, void *appdata_ptr)
@@ -595,11 +597,15 @@ int main(int argc, char **argv)
 
 		int ready[2] = { -1, -1 };
 		pid_t hook = -1;
+#ifdef PRESSURE_BUILD_DESKTOP
 		bool desktop = geteuid() == 0 && !rhost[0] && password_stdin &&
 			strcmp(real_tty, "/dev/tty1") == 0 && idx + 2 == argc &&
 			strcmp(argv[idx], "/usr/bin/trimdesktop") == 0 &&
 			strcmp(argv[idx + 1], "--pressure-session") == 0 &&
 			access(DESKTOP_SESSION_HOOK, X_OK) == 0;
+#else
+		bool desktop = false;
+#endif
 
 		if (desktop && pipe2(ready, O_CLOEXEC) < 0) {
 			perror("press login: browser session notification");
@@ -712,6 +718,7 @@ int main(int argc, char **argv)
 			_exit(127);
 		}
 
+#ifdef PRESSURE_BUILD_DESKTOP
 		if (desktop) {
 			char authenticated;
 			ssize_t received;
@@ -727,6 +734,7 @@ int main(int argc, char **argv)
 					fprintf(stderr, "press login: browser session hook unavailable\n");
 			}
 		}
+#endif
 		int status = 0;
 		while (waitpid(child, &status, 0) < 0 && errno == EINTR)
 			;

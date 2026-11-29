@@ -4,16 +4,17 @@
 # Allow iterative kernel/module development without -Werror halts
 # CONFIG_WERROR is not set
 
-# Loadable kernel modules (for sfw.ko)
+# Loadable kernel modules (for sfw.ko & quadtap.ko)
 CONFIG_MODULES=y
 CONFIG_MODULE_UNLOAD=y
-CONFIG_MODULE_FORCE_UNLOAD=y
+# CONFIG_MODULE_FORCE_UNLOAD is not set
 
 # Disable Netfilter completely -- replaced by sfw (Socket Firewall)
 # CONFIG_NETFILTER is not set
 CONFIG_NAMESPACES=y
 CONFIG_NET_NS=y
 CONFIG_VETH=y
+CONFIG_PACKET=y
 
 # Initramfs & compression
 CONFIG_BLK_DEV_INITRD=y
@@ -35,19 +36,42 @@ CONFIG_9P_FS=y
 CONFIG_9P_FS_POSIX_ACL=y
 CONFIG_9P_FS_SECURITY=y
 
-# Pressure LSM (sole MAC LSM; disable SELinux to avoid xattr/hook overlap)
+# Pressure LSM (Server profile by default) + Yama ptrace confinement
 # CONFIG_SECURITY_SELINUX is not set
 CONFIG_SECURITY=y
 CONFIG_SECURITYFS=y
 CONFIG_SECURITY_NETWORK=y
 CONFIG_SECURITY_PATH=y
+CONFIG_SECURITY_YAMA=y
 CONFIG_SECURITY_PRESSURE=y
-CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,pressure,bpf"
+# CONFIG_SECURITY_PRESSURE_DESKTOP is not set
+CONFIG_LSM="yama,pressure"
 CONFIG_KEYS=y
-CONFIG_BPF=y
-CONFIG_BPF_SYSCALL=y
-CONFIG_BPF_JIT=y
-CONFIG_BPF_LSM=y
+
+# Memory, overflow, ROP & syscall surface hardening
+CONFIG_EXPERT=y
+CONFIG_PER_VMA_LOCK=y
+CONFIG_X86_USER_SHADOW_STACK=y
+# CONFIG_PROC_MEM_FORCE_PTRACE is not set
+CONFIG_PROC_MEM_NO_FORCE=y
+CONFIG_FORTIFY_SOURCE=y
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_SLAB_FREELIST_RANDOM=y
+CONFIG_SLAB_FREELIST_HARDENED=y
+CONFIG_SLAB_BUCKETS=y
+# CONFIG_SLAB_MERGE_DEFAULT is not set
+CONFIG_KMALLOC_PARTITION_CACHES=y
+CONFIG_KMALLOC_PARTITION_RANDOM=y
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+CONFIG_ZERO_CALL_USED_REGS=y
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+CONFIG_BPF_JIT_ALWAYS_ON=y
+# CONFIG_BPF_LSM is not set
+# CONFIG_IO_URING is not set
+# CONFIG_X86_VSYSCALL_EMULATION is not set
+CONFIG_LEGACY_VSYSCALL_NONE=y
+# CONFIG_LEGACY_TIOCSTI is not set
+# CONFIG_MODIFY_LDT_SYSCALL is not set
 
 # Debugging, BTF, Ftrace & GDB kernel scripts
 CONFIG_DEBUG_KERNEL=y

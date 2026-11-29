@@ -1,0 +1,72 @@
+# Pressure + sfw Base Interpreter & Managed Runtime Hardening Policy
+# Unblocks TrimOS UEFI boot/package scripts & hardens managed runtimes:
+#   POSIX sh / Bash / Zsh, PHP & PHP-FPM (OPcache JIT), Java / JVM (Log4Shell/Java4Shell),
+#   Python 3, Node.js / Deno / Bun, Ruby, Perl, Lua / LuaJIT, and .NET CoreCLR.
+#
+# Production workflow: pair this base profile with per-app policies generated via:
+#   sure scan-runtime <app_dir_or_jar_or_php> --pin-sha256 --out app.pr
+
+# 1. Label standard interpreter & runtime binaries (optional for minimal images)
+file "/bin/sh"            label obj:interp_sh      optional;
+file "/bin/dash"          label obj:interp_sh      optional;
+file "/bin/bash"          label obj:interp_bash    optional;
+file "/usr/bin/bash"      label obj:interp_bash    optional;
+file "/bin/zsh"           label obj:interp_zsh     optional;
+file "/usr/bin/zsh"       label obj:interp_zsh     optional;
+
+file "/usr/bin/php"       label obj:interp_php_cli optional;
+file "/usr/bin/php8.2"    label obj:interp_php_cli optional;
+file "/usr/bin/php8.3"    label obj:interp_php_cli optional;
+file "/usr/bin/php8.4"    label obj:interp_php_cli optional;
+file "/usr/sbin/php-fpm"    label obj:interp_php_fpm optional;
+file "/usr/sbin/php-fpm8.2" label obj:interp_php_fpm optional;
+file "/usr/sbin/php-fpm8.3" label obj:interp_php_fpm optional;
+file "/usr/sbin/php-fpm8.4" label obj:interp_php_fpm optional;
+
+file "/usr/bin/java"      label obj:interp_java    optional;
+file "/usr/bin/python3"   label obj:interp_python  optional;
+file "/usr/bin/python3.11" label obj:interp_python optional;
+file "/usr/bin/python3.12" label obj:interp_python optional;
+file "/usr/bin/python3.13" label obj:interp_python optional;
+
+file "/usr/bin/node"      label obj:interp_node    optional;
+file "/usr/bin/nodejs"    label obj:interp_node    optional;
+file "/usr/bin/deno"      label obj:interp_deno    optional;
+file "/usr/bin/bun"       label obj:interp_bun     optional;
+
+file "/usr/bin/ruby"      label obj:interp_ruby    optional;
+file "/usr/bin/perl"      label obj:interp_perl    optional;
+file "/usr/bin/lua"       label obj:interp_lua     optional;
+file "/usr/bin/luajit"    label obj:interp_luajit  optional;
+file "/usr/bin/dotnet"    label obj:interp_dotnet  optional;
+
+# 2. Boot / UEFI installer & init scripts (subj:boot) need POSIX FD ABI + JIT for install hooks
+allow subject subj:boot object obj:posix_fd_abi events { posix_fd } max_prov auth_local;
+allow subject subj:boot object * events { anon_jit } max_prov auth_local;
+
+# 3. POSIX FD ABI (slots 3..63 dup2 redirections & subprocess close loops) for runtime subjects
+allow subject subj:daemon_phpfpm object obj:posix_fd_abi events { posix_fd } max_prov remote;
+allow subject subj:web_php       object obj:posix_fd_abi events { posix_fd } max_prov remote;
+allow subject subj:rt_*          object obj:posix_fd_abi events { posix_fd } max_prov remote;
+
+# 4. Scoped anonymous JIT permissions ONLY for JIT-capable language VMs
+#    (HotSpot JVM, V8/Node/Deno/Bun, PHP Zend OPcache JIT, LuaJIT, Ruby YJIT, Python ctypes, .NET)
+allow subject subj:daemon_phpfpm object obj:interp_php_fpm events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:web_php       object obj:interp_php_cli events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_php        object obj:interp_php_cli events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_java       object obj:interp_java    events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_python     object obj:interp_python  events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_node       object obj:interp_node    events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_node       object obj:interp_deno    events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_node       object obj:interp_bun     events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_ruby       object obj:interp_ruby    events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_perl       object obj:interp_perl    events { open, read, exec, mmap_exec } max_prov remote;
+allow subject subj:rt_lua        object obj:interp_lua     events { open, read, exec, mmap_exec } max_prov remote;
+allow subject subj:rt_lua        object obj:interp_luajit  events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+allow subject subj:rt_dotnet     object obj:interp_dotnet  events { open, read, exec, mmap_exec, anon_jit } max_prov remote;
+
+# 5. Core RCE / Deserialization / Shell-Drop Hard-Stops for Managed Runtimes:
+#    Any runtime tainted with REMOTE network provenance can NEVER execve("/bin/sh"), mknod, or setuid!
+deny subject subj:rt_* object * device dev:seat_tty    events { all } max_prov remote;
+deny subject subj:rt_* object * device dev:storage_blk events { all } max_prov remote;
+deny subject subj:rt_* object * device *               events { exec, mknod, setuid } max_prov remote;

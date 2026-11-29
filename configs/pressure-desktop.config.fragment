@@ -1,0 +1,5 @@
+# Pressure Desktop Build Fragment
+# Enables interactive tty1 desktop session extensions, user namespaces, and local proxy rules.
+CONFIG_SECURITY_PRESSURE=y
+CONFIG_SECURITY_PRESSURE_DESKTOP=y
+CONFIG_USER_NS=y

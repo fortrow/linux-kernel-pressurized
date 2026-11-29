@@ -19,6 +19,7 @@
 
 #include "../../include/uapi/linux/sfw.h"
 #include "policy_parser.h"
+#include "sure_sha256.h"
 
 static void dump_secfs(const char *node, const char *header)
 {
@@ -256,11 +257,18 @@ static void usage(const char *prog)
 		"  %s devices\n"
 		"  %s check <policy.pr>\n"
 		"  %s load <policy.pr>\n"
+		"  %s mode <minimum|targeted|strict|mls>\n"
+		"  %s seal-boot\n"
+		"  %s analyze-elf <binary> [--subject subj:...] [--pin-sha256] [--out file.pr]\n"
+		"  %s scan-runtime <path> [--subject subj:...] [--pin-sha256] [--out file.pr]\n"
+		"  %s import-fc <file_contexts> [--root /] [--out file.pr]\n"
+		"  %s boot-dump [--out file.pr]\n"
 		"  %s dev-label <dev_path_or_netif> <label> <class_id> <local|remote> <max_sessions>\n"
-		"  %s file-label <path> <label> [--local-only] [--user-private <pub_uid>] [--vault]\n"
+		"  %s file-label <path> <label> [--local-only] [--user-private <pub_uid>] [--vault] [--sha256 <auto|hex>] [--mls <spec>]\n"
 		"  %s policy list | policy flush\n"
 		"  %s policy add <allow|deny> <subj_lbl> <obj_lbl> <dev_lbl> <ev_hex> <max_prov>\n",
-		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
+		prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -302,6 +310,40 @@ int main(int argc, char **argv)
 	if (strcmp(argv[1], "load") == 0 && argc >= 3) {
 		return sure_policy_run_file(argv[2], true);
 	}
+
+	if (strcmp(argv[1], "mode") == 0 && argc >= 3) {
+		char cmd[32];
+		snprintf(cmd, sizeof(cmd), "%s\n", argv[2]);
+		int rc = write_secfs("mode", cmd);
+		if (rc < 0) {
+			fprintf(stderr, "sure mode failed: %s\n", strerror(-rc));
+			return 1;
+		}
+		printf("sure: policy mode set to '%s'\n", argv[2]);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "seal-boot") == 0) {
+		int rc = write_secfs("stage", "boot_sealed\n");
+		if (rc < 0) {
+			fprintf(stderr, "sure seal-boot failed: %s\n", strerror(-rc));
+			return 1;
+		}
+		printf("sure: boot stage sealed (BOOT_SEALED)\n");
+		return 0;
+	}
+
+	if (strcmp(argv[1], "analyze-elf") == 0)
+		return sure_cmd_analyze_elf(argc - 2, argv + 2);
+
+	if (strcmp(argv[1], "scan-runtime") == 0)
+		return sure_cmd_scan_runtime(argc - 2, argv + 2);
+
+	if (strcmp(argv[1], "import-fc") == 0)
+		return sure_cmd_import_fc(argc - 2, argv + 2);
+
+	if (strcmp(argv[1], "boot-dump") == 0)
+		return sure_cmd_boot_dump(argc - 2, argv + 2);
 
 	if (strcmp(argv[1], "rollback") == 0) {
 		int r1 = write_secfs("txn", "abort\n");
@@ -349,6 +391,11 @@ int main(int argc, char **argv)
 		const char *label = argv[3];
 		uint32_t flags = 0;
 		uint32_t owner_uid = 0;
+		bool v2 = false, has_sha = false;
+		uint16_t mls_min = 0, mls_max = 0;
+		uint64_t mls_cats = 0;
+		uint8_t sha_raw[32] = { 0 };
+		char sha_hex[68] = "-";
 
 		for (int i = 4; i < argc; i++) {
 			if (strcmp(argv[i], "--local-only") == 0)
@@ -359,34 +406,85 @@ int main(int argc, char **argv)
 				 i + 1 < argc) {
 				flags |= PRESSURE_FILE_USER_PRIVATE;
 				owner_uid = (uint32_t)strtoul(argv[++i], NULL, 10);
+			} else if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc) {
+				const char *hs = argv[++i];
+				v2 = true;
+				has_sha = true;
+				flags |= PRESSURE_FILE_HASH_PINNED;
+				if (strcmp(hs, "auto") == 0) {
+					if (sure_sha256_file(path, sha_raw, sha_hex) < 0) {
+						fprintf(stderr, "sure file-label: cannot hash '%s'\n", path);
+						return 1;
+					}
+				} else {
+					if (!sure_hex_to_bytes32(hs, sha_raw)) {
+						fprintf(stderr, "sure file-label: invalid sha256 '%s'\n", hs);
+						return 1;
+					}
+					sure_bytes32_to_hex(sha_raw, sha_hex);
+				}
+			} else if (strcmp(argv[i], "--mls") == 0 && i + 1 < argc) {
+				const char *ms = argv[++i];
+				if (!sure_parse_mls_spec(ms, &mls_min, &mls_max, &mls_cats)) {
+					fprintf(stderr, "sure file-label: invalid mls '%s'\n", ms);
+					return 1;
+				}
+				v2 = true;
+				flags |= PRESSURE_FILE_MLS_TAGGED;
 			}
 		}
 
-		struct pressure_xattr_disk xd = {
-			.magic = PRESSURE_XATTR_MAGIC,
-			.flags = flags,
-			.file_pub_id = ((uint64_t)rand() << 32) | (uint64_t)rand() | 1ULL,
-			.owner_pub_uid = owner_uid,
-		};
-		snprintf(xd.label, sizeof(xd.label), "%s", label);
-		(void)setxattr(path, XATTR_NAME_PRESSURE, &xd, sizeof(xd), 0);
+		char cmd[480];
+		if (v2) {
+			struct pressure_xattr_disk_v2 xd2 = {
+				.magic = PRESSURE_XATTR_MAGIC_V2,
+				.flags = flags,
+				.file_pub_id = ((uint64_t)rand() << 32) | (uint64_t)rand() | 1ULL,
+				.owner_pub_uid = owner_uid,
+				.mls_min_level = mls_min,
+				.mls_max_level = mls_max ? mls_max : mls_min,
+				.mls_cats = mls_cats,
+			};
+			if (has_sha)
+				memcpy(xd2.sha256, sha_raw, 32);
+			snprintf(xd2.label, sizeof(xd2.label), "%s", label);
+			(void)setxattr(path, XATTR_NAME_PRESSURE, &xd2, sizeof(xd2), 0);
 
-		char cmd[256];
-		snprintf(cmd, sizeof(cmd), "%x %u %s %s\n",
-			 flags, owner_uid, label, path);
+			snprintf(cmd, sizeof(cmd),
+				 "v2 %x %u %u %u %llx %s %s %s\n",
+				 flags, owner_uid,
+				 (unsigned int)xd2.mls_min_level,
+				 (unsigned int)xd2.mls_max_level,
+				 (unsigned long long)xd2.mls_cats,
+				 sha_hex, label, path);
+		} else {
+			struct pressure_xattr_disk xd = {
+				.magic = PRESSURE_XATTR_MAGIC,
+				.flags = flags,
+				.file_pub_id = ((uint64_t)rand() << 32) | (uint64_t)rand() | 1ULL,
+				.owner_pub_uid = owner_uid,
+			};
+			snprintf(xd.label, sizeof(xd.label), "%s", label);
+			(void)setxattr(path, XATTR_NAME_PRESSURE, &xd, sizeof(xd), 0);
+
+			snprintf(cmd, sizeof(cmd), "%x %u %s %s\n",
+				 flags, owner_uid, label, path);
+		}
+
 		int rc = write_secfs("label_path", cmd);
 		if (rc < 0) {
 			fprintf(stderr, "sure file-label failed: %s\n", strerror(-rc));
 			return 1;
 		}
-		printf("sure: labeled '%s' -> label=%s flags=0x%x owner_pub_uid=%u\n",
-		       path, label, flags, owner_uid);
+		printf("sure: labeled '%s' -> label=%s flags=0x%x owner_pub_uid=%u%s\n",
+		       path, label, flags, owner_uid, v2 ? " (v2)" : "");
 		return 0;
 	}
 
 	if (strcmp(argv[1], "policy") == 0 && argc >= 3) {
 		if (strcmp(argv[2], "list") == 0) {
 			dump_secfs("policy", "Active Event & Descriptor Policy Rules");
+			dump_secfs("transitions", "Active Exec Domain Transition Rules");
 			dump_secfs("unix_rules", "Active AF_UNIX Socket Policy Rules");
 			return 0;
 		}

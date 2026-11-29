@@ -2,6 +2,7 @@
 config SECURITY_PRESSURE
 	bool "Pressure Provenance, Secret UID, Device & Encrypted FD LSM"
 	depends on SECURITY && SECURITYFS && NET && INET
+	select CRYPTO_LIB_SHA256
 	default y
 	help
 	  Enables the Pressure Linux Security Module providing:
@@ -11,3 +12,16 @@ config SECURITY_PRESSURE
 	  - Public/secret kernel user & daemon UID mappings with pressure-authd
 	  - Universal /dev & net_device cryptographic IDs and seat exclusivity
 	  - Universal LOCAL vs. REMOTE provenance and event confinement
+
+config SECURITY_PRESSURE_DESKTOP
+	bool "Pressure Desktop Session Extensions (POSIX FD ABI, TTY1 Helpers & Local Proxy)"
+	depends on SECURITY_PRESSURE
+	default n
+	help
+	  Enables workstation/desktop-only Pressure extensions for interactive
+	  graphical and browser sessions on /dev/tty1, including selectable
+	  POSIX descriptor numbering (obj:posix_fd_abi), detached tty1 helpers
+	  (dev:tty1_helper, proc_self_fd), user namespace rules, and
+	  session-scoped loopback proxy/callback sockets.
+
+	  Leave N for hardened TrimOS / standalone server kernels.

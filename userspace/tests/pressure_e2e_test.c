@@ -17,12 +17,16 @@
 #include <signal.h>
 #include <arpa/inet.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <netinet/tcp.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/uio.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <linux/close_range.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 
@@ -119,6 +123,48 @@ static int test_fd_random(void)
 	if (d != NULL) {
 		closedir(d);
 		fprintf(stderr, "FAIL: /proc/self/fd enumeration was not blocked!\n");
+		return 1;
+	}
+
+	/* Verify pidfd_getfd() cannot extract raw private slot indices without 31-bit token */
+	pid_t pf_child = fork();
+	if (pf_child == 0) {
+		int keep = open("/dev/null", O_RDONLY);
+		int pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+		if (keep < PUB_FD_BIT || pfd < PUB_FD_BIT)
+			_exit(90);
+		int stolen = (int)syscall(SYS_pidfd_getfd, pfd, 3, 0);
+		if (stolen >= 0)
+			_exit(91);
+		_exit(0);
+	}
+	int pf_st = 0;
+	waitpid(pf_child, &pf_st, 0);
+	if (!WIFEXITED(pf_st) || WEXITSTATUS(pf_st) != 0) {
+		fprintf(stderr, "FAIL: pidfd_getfd raw private slot probe was not blocked (st=0x%x)!\n",
+			pf_st);
+		return 1;
+	}
+
+	/* Verify close_range(3, ~0U, 0) cleanly closes encrypted FDs >= 3 */
+	int cr1 = open("/dev/null", O_RDONLY);
+	int cr2 = open("/dev/null", O_RDONLY);
+	if (cr1 < PUB_FD_BIT || cr2 < PUB_FD_BIT ||
+	    syscall(SYS_close_range, 3U, ~0U, 0U) != 0) {
+		fprintf(stderr, "FAIL: close_range(3, ~0U, 0) failed!\n");
+		return 1;
+	}
+	pid_t cr_child = fork();
+	if (cr_child == 0) {
+		char c;
+		if (read(cr1, &c, 1) >= 0 || read(cr2, &c, 1) >= 0)
+			_exit(92);
+		_exit(0);
+	}
+	int cr_st = 0;
+	waitpid(cr_child, &cr_st, 0);
+	if (!WIFEXITED(cr_st) || WEXITSTATUS(cr_st) != 0) {
+		fprintf(stderr, "FAIL: close_range did not close encrypted FDs!\n");
 		return 1;
 	}
 
@@ -314,7 +360,52 @@ static int test_sfw_loopback(uint16_t port, bool check_raw_blocked)
 		return 1;
 	}
 
-	printf("[test:sfw-loopback] PASS: 127.0.0.1:%u exchanged via root AF_UNIX sfw worker; raw AF_INET & unapproved WAN blocked\n",
+	/* Verify sfwd broker blocks SOCK_RAW escalation and ifname="lo" external UDP spoofing */
+	pid_t hpid = fork();
+	if (hpid == 0) {
+		int raws = pg_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+		if (raws >= 0) {
+			pg_close(raws);
+			_exit(78);
+		}
+		int us = pg_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		if (us >= 0) {
+			struct sockaddr_in spoof = {
+				.sin_family = AF_INET,
+				.sin_addr.s_addr = inet_addr("8.8.8.8"),
+				.sin_port = htons(4444),
+			};
+			const char *p = "SPOOF";
+			if (pg_sendto_sa(us, p, 5, 0,
+					 (const struct sockaddr *)&spoof,
+					 sizeof(spoof), "lo") >= 0) {
+				pg_close(us);
+				_exit(79);
+			}
+			if (geteuid() != 0) {
+				struct sockaddr_in privp = {
+					.sin_family = AF_INET,
+					.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+					.sin_port = htons(80),
+				};
+				if (pg_bind(us, &privp, "lo") == 0) {
+					pg_close(us);
+					_exit(80);
+				}
+			}
+			pg_close(us);
+		}
+		_exit(0);
+	}
+	int hst = 0;
+	waitpid(hpid, &hst, 0);
+	if (WIFEXITED(hst) && WEXITSTATUS(hst) != 0) {
+		fprintf(stderr, "FAIL: sfwd broker hardening check failed (code=%d)!\n",
+			WEXITSTATUS(hst));
+		return 1;
+	}
+
+	printf("[test:sfw-loopback] PASS: 127.0.0.1:%u exchanged via root AF_UNIX sfw worker; raw AF_INET, SOCK_RAW, lo-spoof & unapproved WAN blocked\n",
 	       port);
 	return 0;
 }
@@ -452,12 +543,24 @@ static int test_shim_loopback6(uint16_t port)
 			_exit(2);
 		const char *msg = "SHIM_IPV6_HELLO";
 		char rep[32] = {};
-		if (send(cli, msg, strlen(msg), 0) <= 0 ||
-		    recv(cli, rep, sizeof(rep) - 1, 0) <= 0 ||
+		/* Exercise native un-interposed write() and read() on STREAM_PIPE */
+		if (write(cli, msg, strlen(msg)) <= 0 ||
+		    read(cli, rep, sizeof(rep) - 1) <= 0 ||
 		    strcmp(rep, "SHIM_IPV6_ACK") != 0)
 			_exit(3);
 		close(cli);
 		_exit(0);
+	}
+
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	struct epoll_event ev = { .events = EPOLLIN, .data.fd = srv };
+	struct epoll_event out_ev = {};
+	if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, srv, &ev) < 0 ||
+	    epoll_wait(ep, &out_ev, 1, 2000) <= 0 || out_ev.data.fd != srv) {
+		fprintf(stderr, "FAIL: native epoll_wait on shimmed TCPv6 listener failed!\n");
+		if (ep >= 0) close(ep);
+		close(srv);
+		return 1;
 	}
 
 	struct sockaddr_in6 peer6 = {};
@@ -465,18 +568,50 @@ static int test_shim_loopback6(uint16_t port)
 	int acc = accept(srv, (struct sockaddr *)&peer6, &plen);
 	if (acc < 0) {
 		perror("shim accept AF_INET6");
+		close(ep);
 		close(srv);
 		return 1;
 	}
+	int one = 1, sdom = 0, stype = 0;
+	socklen_t optl = sizeof(int);
+	if (setsockopt(acc, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) < 0 ||
+	    getsockopt(acc, SOL_SOCKET, SO_DOMAIN, &sdom, &optl) < 0 ||
+	    sdom != AF_INET6 ||
+	    getsockopt(acc, SOL_SOCKET, SO_TYPE, &stype, &optl) < 0 ||
+	    stype != SOCK_STREAM) {
+		fprintf(stderr, "FAIL: post-accept setsockopt/getsockopt failed (dom=%d type=%d)\n",
+			sdom, stype);
+		close(acc);
+		close(ep);
+		close(srv);
+		return 1;
+	}
+
+	ev.events = EPOLLIN;
+	ev.data.fd = acc;
+	if (epoll_ctl(ep, EPOLL_CTL_ADD, acc, &ev) < 0 ||
+	    epoll_wait(ep, &out_ev, 1, 2000) <= 0 || out_ev.data.fd != acc) {
+		fprintf(stderr, "FAIL: native epoll_wait on accepted STREAM_PIPE failed!\n");
+		close(acc);
+		close(ep);
+		close(srv);
+		return 1;
+	}
+	close(ep);
+
 	char buf[32] = {};
-	if (recv(acc, buf, sizeof(buf) - 1, 0) <= 0 ||
+	if (read(acc, buf, sizeof(buf) - 1) <= 0 ||
 	    strcmp(buf, "SHIM_IPV6_HELLO") != 0) {
 		close(acc);
 		close(srv);
 		return 1;
 	}
 	const char *ack = "SHIM_IPV6_ACK";
-	send(acc, ack, strlen(ack), 0);
+	if (write(acc, ack, strlen(ack)) != (ssize_t)strlen(ack)) {
+		close(acc);
+		close(srv);
+		return 1;
+	}
 	close(acc);
 	close(srv);
 
@@ -484,7 +619,7 @@ static int test_shim_loopback6(uint16_t port)
 	waitpid(cpid, &cst, 0);
 	if (!WIFEXITED(cst) || WEXITSTATUS(cst) != 0)
 		return 1;
-	printf("[test:shim-loopback6] PASS: LD_PRELOAD libpressureshim.so transparently brokered AF_INET6 [::1]:%u over AF_UNIX\n",
+	printf("[test:shim-loopback6] PASS: LD_PRELOAD libpressureshim.so brokered AF_INET6 [::1]:%u via STREAM_PIPE + native epoll_wait + read/write\n",
 	       port);
 	return 0;
 }
@@ -553,6 +688,29 @@ static int test_shim_udp_poll(uint16_t port)
 		close(srv);
 		return 1;
 	}
+
+	int stype = 0;
+	socklen_t stlen = sizeof(stype);
+	if (getsockopt(srv, SOL_SOCKET, SO_TYPE, &stype, &stlen) < 0 ||
+	    stype != SOCK_DGRAM) {
+		fprintf(stderr, "FAIL: shim UDP getsockopt(SO_TYPE) returned %d\n", stype);
+		close(cli);
+		close(srv);
+		return 1;
+	}
+
+	int uep = epoll_create1(EPOLL_CLOEXEC);
+	struct epoll_event uev = { .events = EPOLLIN, .data.fd = srv };
+	struct epoll_event uout = {};
+	if (uep < 0 || epoll_ctl(uep, EPOLL_CTL_ADD, srv, &uev) < 0 ||
+	    epoll_wait(uep, &uout, 1, 1000) <= 0 || uout.data.fd != srv) {
+		fprintf(stderr, "FAIL: native epoll_wait(EPOLLIN) did not report UDP datagram ready\n");
+		if (uep >= 0) close(uep);
+		close(cli);
+		close(srv);
+		return 1;
+	}
+	close(uep);
 
 	struct pollfd pfd = { .fd = srv, .events = POLLIN };
 	if (poll(&pfd, 1, 1000) <= 0 || !(pfd.revents & POLLIN)) {
@@ -773,7 +931,68 @@ static int test_remote_containment(void)
 		return 1;
 	}
 
-	printf("[test:remote-containment] PASS: REMOTE worker blocked from localhost sfw (v4/v6), AF_VSOCK, RWX mmap, and execve\n");
+	/* 5. REMOTE worker cannot bypass W^X via memfd_create() or /tmp file PROT_EXEC mmap */
+	pid_t p5 = fork();
+	if (p5 == 0) {
+		int mfd = memfd_create("stage2", 0);
+		if (mfd >= 0) {
+			const unsigned char ret_insn = 0xc3;
+			if (write(mfd, &ret_insn, 1) == 1) {
+				void *mx = mmap(NULL, 4096, PROT_READ | PROT_EXEC,
+						MAP_PRIVATE, mfd, 0);
+				if (mx != MAP_FAILED)
+					_exit(47);
+			}
+			close(mfd);
+		}
+		int tfd = open("/tmp/remote_stage2.bin", O_CREAT | O_RDWR | O_TRUNC, 0755);
+		if (tfd >= 0) {
+			const unsigned char ret_insn = 0xc3;
+			if (write(tfd, &ret_insn, 1) < 0) {}
+			close(tfd);
+			int rfd = open("/tmp/remote_stage2.bin", O_RDONLY);
+			unlink("/tmp/remote_stage2.bin");
+			if (rfd >= 0) {
+				void *tx = mmap(NULL, 4096, PROT_READ | PROT_EXEC,
+						MAP_PRIVATE, rfd, 0);
+				if (tx != MAP_FAILED)
+					_exit(48);
+				close(rfd);
+			}
+		}
+		_exit(0);
+	}
+	int s5 = 0;
+	waitpid(p5, &s5, 0);
+	if (WIFEXITED(s5) && (WEXITSTATUS(s5) == 47 || WEXITSTATUS(s5) == 48)) {
+		fprintf(stderr, "FAIL: REMOTE worker mapped executable memfd/tmp payload (code=%d)!\n",
+			WEXITSTATUS(s5));
+		return 1;
+	}
+
+	/* 6. Confined/REMOTE worker cannot relabel its subject via self_confine or ptrace sibling */
+	pid_t p6 = fork();
+	if (p6 == 0) {
+		int sc = open("/sys/kernel/security/pressure/self_confine", O_WRONLY);
+		if (sc >= 0) {
+			const char *esc = "confine remote 1 subj:daemon_nginx\n";
+			if (write(sc, esc, strlen(esc)) >= 0)
+				_exit(49);
+			close(sc);
+		}
+		if (ptrace(PTRACE_ATTACH, getppid(), NULL, NULL) == 0)
+			_exit(50);
+		_exit(0);
+	}
+	int s6 = 0;
+	waitpid(p6, &s6, 0);
+	if (WIFEXITED(s6) && (WEXITSTATUS(s6) == 49 || WEXITSTATUS(s6) == 50)) {
+		fprintf(stderr, "FAIL: REMOTE worker bypassed self_confine label lock or ptrace (code=%d)!\n",
+			WEXITSTATUS(s6));
+		return 1;
+	}
+
+	printf("[test:remote-containment] PASS: REMOTE worker blocked from localhost sfw (v4/v6), AF_VSOCK, RWX/memfd/tmp exec mmap, self_confine relabel, ptrace, and execve\n");
 	return 0;
 }
 

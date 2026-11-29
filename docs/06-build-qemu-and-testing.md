@@ -1,34 +1,51 @@
-# 06 — Build System, Initramfs, QEMU Harness & End-to-End Verification
+# 06 — Build Profiles (`server` vs. `desktop`), Hardening, QEMU & Verification
 
-All development, kernel compilation, module building, rootfs generation, and automated verification run out-of-tree without root privileges on the host.
+All kernel compilation, module building, userspace builds, policy generation, initramfs packing, and QEMU verification run out-of-tree without requiring root privileges on the build host.
 
 ---
 
-## 1. Build Workflow
+## 1. Build Profiles & Kernel Hardening
 
-### 1.1 Kernel Configuration ([dev/kernel.config.fragment](../dev/kernel.config.fragment))
-Merged atop `x86_64_defconfig` + `kvm_guest.config` into `build/.config`:
-- **Disables Netfilter & SELinux**: `# CONFIG_NETFILTER is not set`, `# CONFIG_SECURITY_SELINUX is not set`.
-- **Enables Pressure LSM**: `CONFIG_SECURITY_PRESSURE=y`, `CONFIG_SECURITYFS=y`, `CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,pressure,bpf"`.
-- **Enables Modules, Namespaces & Virtual Networking**: `CONFIG_MODULES=y`, `CONFIG_NET_NS=y`, `CONFIG_VETH=y`, `CONFIG_IPV6=y` (from `defconfig`).
-- **Enables Xattrs, VirtIO-9p & Kernel Debugging**: `CONFIG_TMPFS_XATTR=y`, `CONFIG_EXT4_FS_SECURITY=y`, `CONFIG_9P_FS_SECURITY=y`, `CONFIG_DEBUG_INFO_DWARF5=y`, `CONFIG_DEBUG_INFO_BTF=y`, `CONFIG_GDB_SCRIPTS=y`.
+### 1.1 `server` vs. `desktop` Profile Split (`PRESSURE_PROFILE`)
+Both [dev/Makefile](../dev/Makefile) and [userspace/Makefile](../userspace/Makefile) accept `PRESSURE_PROFILE=server` *(default)* or `PRESSURE_PROFILE=desktop`:
 
-### 1.2 Step-by-Step Build Commands
+| Aspect | `PRESSURE_PROFILE=server` *(Default)* | `PRESSURE_PROFILE=desktop` |
+| :--- | :--- | :--- |
+| **Kernel Kconfig** | `CONFIG_SECURITY_PRESSURE=y`, `# CONFIG_SECURITY_PRESSURE_DESKTOP is not set` ([configs/trimos-server-x86_64.config](../configs/trimos-server-x86_64.config)) | Merges [configs/pressure-desktop.config.fragment](../configs/pressure-desktop.config.fragment) (`CONFIG_SECURITY_PRESSURE_DESKTOP=y`) |
+| **Desktop Helpers** | `session` ioctl, `127.0.0.1:18443/1455` loopback proxy, `dev:tty1_helper`, and `PEV_USERNS*` compiled out | Compiled in for verified physical `tty1` desktop sessions |
+| **Userspace Binaries** | `pressure-authd`, `pressure-authctl`, `press`, `sure`, `sfw`, `sfw-dhcp`, `sfw-resolve`, `pam_pressure.so`, `libpressureshim.so`, `pressure_e2e_test` | All server binaries **plus** `sfw-curl` and `sfw-connect` |
+| **Bundled Policies** | `server.pr`, `interpreters.pr`, `developer.pr` | All server policies **plus** `desktop.pr` |
+
+### 1.2 Kernel & Userspace Attack-Surface Hardening
+- **Kernel ([configs/trimos-server-x86_64.config](../configs/trimos-server-x86_64.config), [dev/kernel.config.fragment](../dev/kernel.config.fragment))**:
+  - Selects `CONFIG_CRYPTO_LIB_SHA256=y` for v2 xattr integrity verification and boot manifests.
+  - Enables `CONFIG_SLAB_FREELIST_RANDOM=y`, `CONFIG_SLAB_FREELIST_HARDENED=y`, `CONFIG_SHUFFLE_PAGE_ALLOCATOR=y`, `CONFIG_RANDOM_KMALLOC_CACHES=y`, `CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y`, and `CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y`.
+  - Disables high-risk RCE/LPE kernel surfaces: `CONFIG_NETFILTER=n`, `CONFIG_SECURITY_SELINUX=n`, `CONFIG_IO_URING=n`, `CONFIG_BPF_SYSCALL=n`, `CONFIG_USERFAULTFD=n`, `CONFIG_X86_VSYSCALL_EMULATION=n`, `CONFIG_MODIFY_LDT_SYSCALL=n`, `CONFIG_LEGACY_TIOCSTI=n`, `CONFIG_KEXEC=n`, `CONFIG_KEXEC_FILE=n`, `CONFIG_HIBERNATION=n`, `CONFIG_DEVMEM=n`, and `CONFIG_PROC_KCORE=n`.
+  - **Pariwall & QuadTap Compatibility Preserved**: Retains `CONFIG_MODULES=y` (`sfw.ko`, `quadtap.ko`), `sfw-dhcp` (`SOCK_DGRAM` broadcast/device-bound DHCP), `inner0`/`lan0` IPv4/IPv6 forwarding & NAT, and `PRESSURE_FDSLOT_PREOPENED` pre-opened device descriptor compatibility.
+- **Userspace ([userspace/Makefile](../userspace/Makefile))**:
+  - Compiled with `-fPIE -pie`, `-fstack-protector-strong`, `-fstack-clash-protection`, `-fcf-protection=full`, `-D_FORTIFY_SOURCE=3`, `-Wl,-z,relro,-z,now`, and `-Wl,-z,noexecstack`.
+
+---
+
+## 2. Step-by-Step Build Commands
+
 Run from the repository root:
 
 ```bash
-# 1. Generate out-of-tree build/.config (first time or after editing fragment)
+# 1. Generate out-of-tree build/.config (default: PRESSURE_PROFILE=server)
 make -f dev/Makefile config
+# Or for desktop profile:
+# make -f dev/Makefile PRESSURE_PROFILE=desktop config
 
-# 2. Compile patched Linux 7.3.5 bzImage, in-tree modules, and GDB scripts (uses .ccache/)
+# 2. Compile patched Linux 7.3.5 bzImage and in-tree modules
 make -f dev/Makefile kernel
 
-# 3. Compile dual-stack sfw.ko loadable kernel module and stage into dev/shared/
+# 3. Compile event-driven dual-stack sfw.ko loadable module
 make -C modules/sfw
-
-# 4. Build userspace and stage the SFW kernel module
-make -C userspace
 cp -f modules/sfw/sfw.ko dev/shared/sfw.ko
+
+# 4. Build hardened userspace binaries, libraries, generators & policies
+make -C userspace PRESSURE_PROFILE=server
 
 # 5. Pack build/initramfs.cpio.gz
 make -f dev/Makefile initramfs
@@ -36,61 +53,53 @@ make -f dev/Makefile initramfs
 
 ---
 
-## 2. Initramfs & QEMU/KVM Testbed (`dev/mkinitramfs.sh`, `dev/run-qemu.sh`)
+## 3. Policy Validation & Generator Verification (Host & Guest)
 
-### 2.1 Initramfs Layout ([dev/mkinitramfs.sh](../dev/mkinitramfs.sh))
-Builds a self-contained ~7.9 MiB `build/initramfs.cpio.gz` containing:
-- BusyBox userland + `/usr/sbin/ip`, `setfattr`, `getfattr`, `capsh`, `keyctl`, `strace`.
-- `pressure-authd`, `pressure-authctl`, `press`, `sure`, `sfw`, and `pressure_e2e_test` in `/usr/sbin/` along with their required `glibc`, `libcrypto`, and `libpam` shared libraries.
-- `/lib/x86_64-linux-gnu/security/pam_pressure.so` and `/etc/pam.d/pressure-login`.
-- `/lib/x86_64-linux-gnu/libpressureshim.so` (`LD_PRELOAD` interposer).
-- Custom PID 1 `/init` mounting `proc`, `sysfs`, `devtmpfs`, `devpts`, XATTR-backed `tmpfs` (`/tmp`, `/run`, `/home`, `/var`, `/etc/pressure`), `securityfs` (`/sys/kernel/security`), and VirtIO-9p (`dev/shared` $\rightarrow$ `/mnt/host`). Because `/mnt/host` is live-shared via 9p, iterating on `sfw.ko`, userspace tools, or `.pr` policies on the host makes them immediately available in QEMU without rebuilding `bzImage`!
-
-### 2.2 Running QEMU & Attaching GDB ([dev/run-qemu.sh](../dev/run-qemu.sh))
 ```bash
-# Run full automated Pressure + Dual-Stack sfw + Policy Parser verification suite
+# Validate all shipped policy profiles
+./dev/shared/sure check dev/shared/policies/interpreters.pr
+./dev/shared/sure check dev/shared/policies/developer.pr
+./dev/shared/sure check dev/shared/policies/server.pr
+
+# Test ELF closure & multi-language runtime policy synthesis + SHA-256 pinning
+./dev/shared/sure analyze-elf ./dev/shared/pressure-authd --pin-sha256 --out /tmp/authd.pr
+./dev/shared/sure check /tmp/authd.pr
+
+./dev/shared/sure scan-runtime /path/to/php_or_java_or_python_app --pin-sha256 --out /tmp/app.pr
+./dev/shared/sure check /tmp/app.pr
+```
+
+---
+
+## 4. Running QEMU, GDB & End-to-End Verification
+
+```bash
+# Run full automated Pressure + Event-Driven sfw + NAT44/NAT66 + 3-Strike E2E test suite
 ./dev/run-qemu.sh --pressure-test
 
 # Boot interactive VM console (Ctrl-A X to exit)
 make -f dev/Makefile boot
 
-# Debug kernel / LSM / sfw.ko with GDB:
-# Terminal 1:
-./dev/run-qemu.sh --gdb --freeze
-# Terminal 2:
-make -f dev/Makefile gdb
+# Debug kernel / Pressure LSM / sfw.ko with GDB:
+./dev/run-qemu.sh --gdb --freeze   # Terminal 1
+make -f dev/Makefile gdb           # Terminal 2
 ```
 
----
-
-## 3. End-to-End Automated Verification Suite
-
-Executed inside QEMU when `pressure_test=1` is passed on `/proc/cmdline` via [run_pressure_tests.sh](../userspace/tests/run_pressure_tests.sh) and [pressure_e2e_test.c](../userspace/tests/pressure_e2e_test.c):
-
-| Stage | Test Target | What Is Asserted |
-| :---: | :--- | :--- |
-| **0** | LSM & Netfilter Check | `/sys/kernel/security/lsm` contains `pressure`; `/proc/sys/net/netfilter` does not exist. |
-| **1** | Boot Services | `press boot-init`, `insmod sfw.ko` (`/run/pressure/sfw/mux.sock` live), `pressure-authd --daemon` (`authd_pid` registered), `press enforce on`. |
-| **2** | Pre-Login Dual-Stack `sfw` + Shim | Stage is `PRELOGIN`; `127.0.0.1:19080` and `[::1]:19086` succeed via `libpressuresock`; `[::1]:19087` succeeds via `LD_PRELOAD=libpressureshim.so`; raw `socket(AF_INET)` & `socket(AF_INET6)` fail (`DIRECT_IP_SOCKET_BLOCKED`); unapproved WAN `10.99.0.1:4444` & `[2001:db8::99]:4444` fail (`SFW_FIREWALL_DROP`). |
-| **2b** | Live IPv4 `FORWARD` + NAT44 | Across `lan_ns` (`10.10.1.2`) $\leftrightarrow$ router $\leftrightarrow$ `wan_ns` (`192.0.2.2` with no route to `10.10.1.0/24`): `sfw chain policy forward drop` blocks traffic; live `MASQUERADE` (`10.10.1.0/24` $\rightarrow$ `192.0.2.1`) and `DNAT` (`192.0.2.1:8088` $\rightarrow$ `10.10.1.2:9090`) succeed with `ESTABLISHED` conntrack entries. |
-| **2c** | Live IPv6 `FORWARD` + NAT66 via `sure load` | Across `lan_ns` (`fd00:10::2`) $\leftrightarrow$ router $\leftrightarrow$ `wan_ns` (`fd00:20::2` with no route to `fd00:10::/64`): unapproved IPv6 TCP blocked while ICMPv6 NDP works; `sure load /tmp/live_ipv6_nat.pr` applies IPv6 rules; `NAT66 MASQUERADE` (`fd00:10::2` $\rightarrow$ `fd00:20::1`) and `NAT66 DNAT` (`[fd00:20::1]:8089` $\rightarrow$ `[fd00:10::2]:9091`) succeed. |
-| **3–4** | `pressure-authd` & Vault Hard-Stop | Provisions `alice`, `bob`, `webd`, `dbd` with random `pub_uid >= 100000` and `!` in `/etc/shadow`; verifies `uid=0` outside `pressure-authd` is denied `/etc/pressure/auth.vault`. |
-| **5** | PAM Login & Encrypted 31-bit FDs | `press login alice ... /dev/tty1` transitions stage to `POSTLOGIN`; 14 file/socket opens return non-monotonic collision-free `0x40000000+` tokens; `fcntl`, `dup`, close/reopen anti-replay, and `/proc/self/fd` block verified; post-login IPv4 & IPv6 `sfw` loopback verified. |
-| **6** | Secret `kpriv_uid` Hard-Stops | Unauthenticated `root` (`uid=0`) and `bob` both denied `/home/alice/secret_budget.txt` and `/var/lib/dbd/records.db`; ticketless `setuid(ALICE_UID)` denied (`-EPERM`). |
-| **7** | `/dev` Seat Exclusivity & Peripheral Guard | Second concurrent login on occupied `/dev/tty1` (`max_sessions=1`) rejected; `webd` daemon denied `/dev/input/event0`, `/dev/uinput`, `/dev/sr0`, `/dev/tty1`, and `mknod`. |
-| **8** | `REMOTE` Containment | `REMOTE`-tainted `webd` worker denied `127.0.0.1` and `[::1]` via `sfw`, denied `PROT_WRITE\|PROT_EXEC` `mmap`, and denied `execve("/bin/sh")`. |
-| **9–10** | 3-Strike Audit + `SIGKILL` | Forged FD probes `1` & `2` return `-EBADF`; strike `3` (`0x5abc9876`) triggers immediate uncatchable kernel `SIGKILL` (`WTERMSIG == SIGKILL`) and appears in `sure report`. |
+Inside QEMU, [run_pressure_tests.sh](../userspace/tests/run_pressure_tests.sh) and [pressure_e2e_test.c](../userspace/tests/pressure_e2e_test.c) verify:
+1. Pressure LSM registration, absence of Netfilter, `sfw.ko` `/run/pressure/sfw/mux.sock` readiness, and `pressure-authd` vault registration.
+2. Event-driven `SFW_FLAG_STREAM_PIPE` / `SFW_FLAG_DGRAM_PIPE` IPv4 & IPv6 socket operations via both `libpressuresock` and `LD_PRELOAD=libpressureshim.so`, raw IP socket blocking (`DIRECT_IP_SOCKET_BLOCKED`), and unapproved WAN drops (`SFW_FIREWALL_DROP`).
+3. Live dual-stack 5-chain `FORWARD` filtering, stateful `conntrack`/`conntrack6`, and `NAT44`/`NAT66` (`MASQUERADE` + `DNAT`) applied via `sfw` CLI and `sure load`.
+4. AES-256-GCM vault hard-stops against `uid=0`, PAM login seat exclusivity (`max_sessions=1`), non-monotonic `0x40000000+` Feistel FD allocation, close/reopen anti-replay, shell redirection (`3..63`) compatibility, and `/proc/self/fd` lockdown.
+5. `REMOTE` provenance containment (blocking localhost sockets, unauthorized `W+X` / anonymous `PROT_EXEC`, `REMOTE_WRITTEN` execution, and `execve("/bin/sh")`) and 3-strike uncatchable `SIGKILL` delivery.
 
 ---
 
-## 4. Exporting a Standalone Kernel Patch
-
-To generate a clean `git diff` against the pristine upstream `v7.3.5` tag:
+## 5. Exporting a Standalone Kernel Patch
 
 ```bash
-# Kernel-only patch (excludes dev/ harness)
+# Kernel-only patch against upstream v7.3.5 (excludes dev/ harness)
 make -f dev/Makefile patch > ../pressure-linux-7.3.5.patch
 
-# Full patch including dev/, modules/sfw/, userspace/, and docs/
+# Full patch including configs/, dev/, modules/sfw/, userspace/, and docs/
 git diff v7.3.5..HEAD > ../pressure-full-suite-7.3.5.patch
 ```

@@ -345,6 +345,10 @@ static bool extract_tuple(struct sk_buff *skb, struct sfw_tuple *t)
 	t->sport = 0;
 	t->dport = 0;
 
+	/* Non-initial IPv4 fragments carry payload at iph + ihl, not L4 headers */
+	if (iph->frag_off & htons(IP_OFFSET))
+		return true;
+
 	if (iph->protocol == IPPROTO_TCP) {
 		const struct tcphdr *th;
 		if (!pskb_may_pull(skb, ihl + sizeof(struct tcphdr)))
@@ -375,7 +379,7 @@ static bool extract_tuple6(struct sk_buff *skb, struct sfw_tuple6 *t,
 {
 	const struct ipv6hdr *ip6h;
 	unsigned int off = sizeof(struct ipv6hdr);
-	u8 nexthdr;
+	u8 nexthdr, hoplimit;
 	int ext_steps = 0;
 
 	*is_ndp_bypass = false;
@@ -386,21 +390,45 @@ static bool extract_tuple6(struct sk_buff *skb, struct sfw_tuple6 *t,
 	t->saddr = ip6h->saddr;
 	t->daddr = ip6h->daddr;
 	nexthdr = ip6h->nexthdr;
+	hoplimit = ip6h->hop_limit;
 
 	while ((nexthdr == NEXTHDR_HOP || nexthdr == NEXTHDR_ROUTING ||
-		nexthdr == NEXTHDR_DEST) && ext_steps++ < 6) {
-		const u8 *eh;
-		unsigned int ehlen;
+		nexthdr == NEXTHDR_DEST || nexthdr == NEXTHDR_FRAGMENT) &&
+	       ext_steps++ < 6) {
+		if (nexthdr == NEXTHDR_FRAGMENT) {
+			const struct frag_hdr *fh;
 
-		if (!pskb_may_pull(skb, off + 2))
-			return false;
-		eh = (const u8 *)ipv6_hdr(skb) + off;
-		nexthdr = eh[0];
-		ehlen = ((unsigned int)eh[1] + 1) * 8;
-		if (!pskb_may_pull(skb, off + ehlen))
-			return false;
-		off += ehlen;
+			if (!pskb_may_pull(skb, off + sizeof(struct frag_hdr)))
+				return false;
+			fh = (const struct frag_hdr *)((const u8 *)ipv6_hdr(skb) + off);
+			nexthdr = fh->nexthdr;
+			off += sizeof(struct frag_hdr);
+			if (fh->frag_off & htons(IP6_OFFSET)) {
+				t->proto = nexthdr;
+				t->sport = 0;
+				t->dport = 0;
+				*l4_off_out = off;
+				return true;
+			}
+			continue;
+		}
+		{
+			const u8 *eh;
+			unsigned int ehlen;
+
+			if (!pskb_may_pull(skb, off + 2))
+				return false;
+			eh = (const u8 *)ipv6_hdr(skb) + off;
+			nexthdr = eh[0];
+			ehlen = ((unsigned int)eh[1] + 1) * 8;
+			if (!pskb_may_pull(skb, off + ehlen))
+				return false;
+			off += ehlen;
+		}
 	}
+	if (nexthdr == NEXTHDR_HOP || nexthdr == NEXTHDR_ROUTING ||
+	    nexthdr == NEXTHDR_DEST || nexthdr == NEXTHDR_FRAGMENT)
+		return false;
 
 	t->proto = nexthdr;
 	t->sport = 0;
@@ -427,12 +455,15 @@ static bool extract_tuple6(struct sk_buff *skb, struct sfw_tuple6 *t,
 			return false;
 		icmp6h = (const struct icmp6hdr *)((const u8 *)ipv6_hdr(skb) + off);
 		/*
-		 * Permit L2 Neighbor Discovery (RS=133, RA=134, NS=135, NA=136)
-		 * and MLDv1/v2 (130, 131, 132, 143) unconditionally so IPv6
-		 * neighbor resolution works even under default DROP policies!
+		 * Permit L2 Neighbor Discovery (RS=133..NA=136 with RFC 4861
+		 * hop_limit == 255) and link-local MLDv1/v2 (130..132, 143,
+		 * hop_limit == 1) on local chains so neighbor resolution works
+		 * under default DROP without allowing off-link RA/NDP spoofing.
 		 */
-		if ((icmp6h->icmp6_type >= 130 && icmp6h->icmp6_type <= 136) ||
-		    icmp6h->icmp6_type == 143) {
+		if ((icmp6h->icmp6_type >= 133 && icmp6h->icmp6_type <= 136 &&
+		     hoplimit == 255) ||
+		    (((icmp6h->icmp6_type >= 130 && icmp6h->icmp6_type <= 132) ||
+		      icmp6h->icmp6_type == 143) && hoplimit == 1)) {
 			*is_ndp_bypass = true;
 			return true;
 		}
@@ -874,8 +905,10 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 		return -EPERM;
 	}
 
-	if (!extract_tuple(skb, &tup))
-		return 0;
+	if (!extract_tuple(skb, &tup)) {
+		atomic64_inc(&pkt_dropped[chain]);
+		return -EPERM;
+	}
 
 	spin_lock_irqsave(&sfw_pkt_lock, flags);
 	ct = lookup_ct_locked(&tup, &is_reply);
@@ -1137,10 +1170,12 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 		return -EPERM;
 	}
 
-	if (!extract_tuple6(skb, &tup, &l4_off, &ndp_bypass))
-		return 0;
+	if (!extract_tuple6(skb, &tup, &l4_off, &ndp_bypass)) {
+		atomic64_inc(&pkt_dropped[chain]);
+		return -EPERM;
+	}
 
-	if (ndp_bypass) {
+	if (ndp_bypass && chain != SFW_CHAIN_FORWARD) {
 		atomic64_inc(&pkt_accepted[chain]);
 		return 0;
 	}

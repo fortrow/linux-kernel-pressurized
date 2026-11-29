@@ -39,6 +39,11 @@ const char *pressure_reason_str(enum pressure_violation_reason r)
 	case PVIO_TTY_SPOOF_BLOCKED:	return "TTY_SPOOF_BLOCKED";
 	case PVIO_USERNS_DENIED:	return "USER_NAMESPACE_POLICY_DENY";
 	case PVIO_SESSION_REVOKED:	return "SESSION_REVOKED_OR_DETACHED";
+	case PVIO_PTRACE_BLOCKED:	return "PTRACE_OR_VM_HIJACK_BLOCKED";
+	case PVIO_MODULE_LOAD_BLOCKED:	return "UNAUTHORIZED_MODULE_LOAD";
+	case PVIO_INTEGRITY_MISMATCH:	return "SHA256_INTEGRITY_MISMATCH";
+	case PVIO_BOOT_MANIFEST_DENY:	return "BOOT_MANIFEST_HARDSTOP";
+	case PVIO_MLS_DENY:		return "MLS_DOMINANCE_DENY";
 	default:			return "UNKNOWN";
 	}
 }
@@ -152,7 +157,7 @@ int pressure_vfs_encode_new_fd(struct files_struct *files, struct fdtable *fdt,
 		nonce = (last + 1U) ? (u16)(last + 1U) : 1U;
 
 	WRITE_ONCE(fdt->pg_slots[priv_fd].nonce, nonce);
-	fdt->pg_slots[priv_fd].file_priv_id = 0;
+	WRITE_ONCE(fdt->pg_slots[priv_fd].flags, 0);
 
 	pt30 = (((u32)nonce) << 14) | (priv_fd & 0x3fffU);
 	ct30 = pressure_feistel30_encrypt(&files->pressure_fd_key, pt30);
@@ -163,10 +168,10 @@ int pressure_vfs_decode_fd_install(struct files_struct *files,
 				   struct fdtable *fdt, unsigned int fd,
 				   struct file *file, unsigned int *priv_out)
 {
-	struct pressure_file_blob *fblob;
 	u32 pt30, priv_fd;
 	u16 nonce;
 
+	(void)file;
 	if (!READ_ONCE(files->pressure_fd_mode) || fd < 3) {
 		*priv_out = fd;
 		return 0;
@@ -182,11 +187,6 @@ int pressure_vfs_decode_fd_install(struct files_struct *files,
 	if (priv_fd >= fdt->max_fds || nonce == 0 ||
 	    READ_ONCE(fdt->pg_slots[priv_fd].nonce) != nonce)
 		return -EBADF;
-
-	fblob = pressure_file(file);
-	if (fblob)
-		WRITE_ONCE(fdt->pg_slots[priv_fd].file_priv_id,
-			   fblob->file_priv_id);
 
 	*priv_out = priv_fd;
 	return 0;
@@ -258,7 +258,6 @@ void pressure_vfs_release_slot(struct fdtable *fdt, unsigned int priv_fd)
 		READ_ONCE(fdt->pg_slots[priv_fd].nonce);
 	WRITE_ONCE(fdt->pg_slots[priv_fd].nonce, 0);
 	WRITE_ONCE(fdt->pg_slots[priv_fd].flags, 0);
-	WRITE_ONCE(fdt->pg_slots[priv_fd].file_priv_id, 0);
 }
 
 static void record_violation(struct task_struct *tsk,
@@ -379,6 +378,17 @@ void pressure_vfs_report_bad_fd(unsigned int bad_fd, int reason)
 		PVIO_FORBIDDEN_DUP2 : PVIO_BAD_FD_TOKEN;
 	pressure_record_violation(current, r, bad_fd,
 				  reason == 2 ? "dup2_fixed_fd" : "forged_pub_fd");
+}
+
+bool pressure_vfs_allow_fixed_dup2(unsigned int newfd)
+{
+	if (newfd <= 2)
+		return true;
+	if (newfd <= PRESSURE_SHELL_DUP_MAX &&
+	    pressure_effective_prov(current, current_cred()) !=
+	    PRESSURE_PROV_REMOTE)
+		return true;
+	return false;
 }
 
 int pressure_format_audit(struct seq_file *m, void *v)

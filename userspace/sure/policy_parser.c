@@ -23,16 +23,22 @@
 
 #include "../../include/uapi/linux/sfw.h"
 #include "policy_parser.h"
+#include "sure_sha256.h"
 
-#define MAX_VARS	128
-#define MAX_STMTS	512
+#define MAX_VARS	256
+#define MAX_STMTS	16384
 #define MAX_STMT_TOKS	64
 #define MAX_INC_DEPTH	8
 
 enum pr_op_kind {
 	PR_OP_ENFORCE = 1,
+	PR_OP_MODE,
+	PR_OP_STAGE,
 	PR_OP_POLICY_FLUSH,
 	PR_OP_POLICY_RULE,
+	PR_OP_TRANS_FLUSH,
+	PR_OP_TRANS_RULE,
+	PR_OP_BOOT_MANIFEST,
 	PR_OP_DEV_RULE,
 	PR_OP_NETDEV_RULE,
 	PR_OP_FILE_LABEL,
@@ -57,9 +63,17 @@ struct pr_compiled_op {
 	char src_file[128];
 	int line;
 	bool optional;
+	bool v2_xattr;
+	bool sha256_auto;
+	bool has_sha256;
 	uint32_t u1;
 	uint32_t u2;
-	char target[160];
+	uint16_t mls_min;
+	uint16_t mls_max;
+	uint64_t mls_cats;
+	uint8_t sha256_raw[32];
+	char sha256_hex[68];
+	char target[256];
 	char label[32];
 	char prov[16];
 	char kern_line[320];
@@ -167,15 +181,120 @@ static int parse_ev_bit(const char *s, uint32_t *out)
 	if (strcmp(s, "sock_send") == 0)    { *out |= PEV_SOCK_SEND; return 0; }
 	if (strcmp(s, "sock_recv") == 0)    { *out |= PEV_SOCK_RECV; return 0; }
 	if (strcmp(s, "login") == 0)        { *out |= PEV_LOGIN; return 0; }
+#ifdef PRESSURE_BUILD_DESKTOP
 	if (strcmp(s, "proc_self_fd") == 0) { *out |= PEV_PROC_SELF_FD; return 0; }
 	if (strcmp(s, "local_proxy") == 0)   { *out |= PEV_LOCAL_PROXY; return 0; }
 	if (strcmp(s, "local_callback") == 0) { *out |= PEV_LOCAL_CALLBACK; return 0; }
 	if (strcmp(s, "local_callback_relay") == 0) { *out |= PEV_LOCAL_CALLBACK_RELAY; return 0; }
 	if (strcmp(s, "userns_nested") == 0) { *out |= PEV_USERNS_NESTED; return 0; }
 	if (strcmp(s, "userns") == 0)       { *out |= PEV_USERNS; return 0; }
+#endif
 	if (strcmp(s, "mmap_write") == 0)   { *out |= PEV_MMAP_WRITE; return 0; }
-	if (strcmp(s, "all") == 0 || strcmp(s, "*") == 0) { *out |= PEV_ALL & ~(PEV_USERNS | PEV_USERNS_NESTED | PEV_LOCAL_PROXY | PEV_PROC_SELF_FD); return 0; }
+	if (strcmp(s, "anon_jit") == 0)     { *out |= PEV_ANON_JIT; return 0; }
+	if (strcmp(s, "posix_fd") == 0)     { *out |= PEV_POSIX_FD; return 0; }
+	if (strcmp(s, "all") == 0 || strcmp(s, "*") == 0) {
+		*out |= PEV_ALL & ~(PEV_USERNS | PEV_USERNS_NESTED |
+				    PEV_LOCAL_PROXY | PEV_PROC_SELF_FD |
+				    PEV_LOCAL_CALLBACK | PEV_LOCAL_CALLBACK_RELAY |
+				    PEV_ANON_JIT | PEV_POSIX_FD);
+		return 0;
+	}
 	return -1;
+}
+
+static bool parse_mls_cats_part(const char *cs, uint64_t *cats_out)
+{
+	uint64_t mask = 0;
+
+	if (!cs || !*cs || strcmp(cs, "none") == 0 || strcmp(cs, "0") == 0) {
+		*cats_out = 0;
+		return true;
+	}
+	if (strncmp(cs, "0x", 2) == 0 || strncmp(cs, "0X", 2) == 0 ||
+	    isdigit((unsigned char)cs[0])) {
+		char *end = NULL;
+		unsigned long long v = strtoull(cs, &end, 0);
+		if (!end || *end != '\0')
+			return false;
+		*cats_out = (uint64_t)v;
+		return true;
+	}
+	/* SELinux-style c0,c3 or c0.c7 category list (c0..c63) */
+	const char *p = cs;
+	while (*p) {
+		if (*p != 'c' && *p != 'C')
+			return false;
+		p++;
+		char *end = NULL;
+		unsigned long a = strtoul(p, &end, 10);
+		if (!end || end == p || a >= 64)
+			return false;
+		p = end;
+		if (*p == '.') {
+			p++;
+			if (*p != 'c' && *p != 'C')
+				return false;
+			p++;
+			unsigned long b = strtoul(p, &end, 10);
+			if (!end || end == p || b >= 64 || b < a)
+				return false;
+			for (unsigned long k = a; k <= b; k++)
+				mask |= (1ULL << k);
+			p = end;
+		} else {
+			mask |= (1ULL << a);
+		}
+		if (*p == ',')
+			p++;
+		else if (*p != '\0')
+			return false;
+	}
+	*cats_out = mask;
+	return true;
+}
+
+bool sure_parse_mls_spec(const char *spec, uint16_t *min_lvl,
+			 uint16_t *max_lvl, uint64_t *cats)
+{
+	char buf[96];
+	char *colon, *dash, *end = NULL;
+	unsigned long lo = 0, hi = 0;
+
+	if (!spec || !*spec || strlen(spec) >= sizeof(buf))
+		return false;
+	snprintf(buf, sizeof(buf), "%s", spec);
+
+	colon = strchr(buf, ':');
+	if (colon) {
+		*colon++ = '\0';
+		if (!parse_mls_cats_part(colon, cats))
+			return false;
+	} else {
+		*cats = 0;
+	}
+
+	dash = strchr(buf, '-');
+	if (dash)
+		*dash++ = '\0';
+
+	const char *lp = (buf[0] == 's' || buf[0] == 'S') ? buf + 1 : buf;
+	lo = strtoul(lp, &end, 10);
+	if (!end || *end != '\0' || lo > 65535)
+		return false;
+
+	if (dash) {
+		const char *hp = (dash[0] == 's' || dash[0] == 'S') ?
+				 dash + 1 : dash;
+		hi = strtoul(hp, &end, 10);
+		if (!end || *end != '\0' || hi > 65535 || hi < lo)
+			return false;
+	} else {
+		hi = lo;
+	}
+
+	*min_lvl = (uint16_t)lo;
+	*max_lvl = (uint16_t)hi;
+	return true;
 }
 
 static int parse_sfw_dir(const char *s)
@@ -427,26 +546,70 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 	snprintf(op->src_file, sizeof(op->src_file), "%s", file);
 	op->line = line;
 
-	/* 3. set enforce <on|off|1|0>; */
+	/* 3. set <enforce|mode|stage|boot_manifest> <val>; */
 	if (strcmp(toks[0], "set") == 0) {
-		if (ntok != 3 || strcmp(toks[1], "enforce") != 0) {
-			fprintf(stderr, "%s:%d: expected 'set enforce <on|off>;'\n",
+		if (ntok != 3) {
+			fprintf(stderr, "%s:%d: expected 'set <enforce|mode|stage|boot_manifest> <val>;'\n",
 				file, line);
 			return -1;
 		}
-		if (strcmp(toks[2], "on") == 0 || strcmp(toks[2], "1") == 0)
-			op->u1 = 1;
-		else if (strcmp(toks[2], "off") == 0 || strcmp(toks[2], "0") == 0)
-			op->u1 = 0;
-		else {
-			fprintf(stderr, "%s:%d: invalid enforce mode '%s'\n",
-				file, line, toks[2]);
-			return -1;
+		if (strcmp(toks[1], "enforce") == 0) {
+			if (strcmp(toks[2], "on") == 0 || strcmp(toks[2], "1") == 0)
+				op->u1 = 1;
+			else if (strcmp(toks[2], "off") == 0 || strcmp(toks[2], "0") == 0)
+				op->u1 = 0;
+			else {
+				fprintf(stderr, "%s:%d: invalid enforce mode '%s'\n",
+					file, line, toks[2]);
+				return -1;
+			}
+			op->kind = PR_OP_ENFORCE;
+			snprintf(op->kern_line, sizeof(op->kern_line), "%u\n", op->u1);
+			ctx->op_cnt++;
+			return 0;
 		}
-		op->kind = PR_OP_ENFORCE;
-		snprintf(op->kern_line, sizeof(op->kern_line), "%u\n", op->u1);
-		ctx->op_cnt++;
-		return 0;
+		if (strcmp(toks[1], "mode") == 0) {
+			if (strcmp(toks[2], "minimum") != 0 &&
+			    strcmp(toks[2], "targeted") != 0 &&
+			    strcmp(toks[2], "strict") != 0 &&
+			    strcmp(toks[2], "mls") != 0) {
+				fprintf(stderr, "%s:%d: invalid policy mode '%s' (expected minimum|targeted|strict|mls)\n",
+					file, line, toks[2]);
+				return -1;
+			}
+			op->kind = PR_OP_MODE;
+			snprintf(op->kern_line, sizeof(op->kern_line), "%s\n", toks[2]);
+			ctx->op_cnt++;
+			return 0;
+		}
+		if (strcmp(toks[1], "stage") == 0) {
+			if (strcmp(toks[2], "boot_sealed") != 0 &&
+			    strcmp(toks[2], "BOOT_SEALED") != 0) {
+				fprintf(stderr, "%s:%d: invalid stage '%s' (expected boot_sealed)\n",
+					file, line, toks[2]);
+				return -1;
+			}
+			op->kind = PR_OP_STAGE;
+			snprintf(op->kern_line, sizeof(op->kern_line), "boot_sealed\n");
+			ctx->op_cnt++;
+			return 0;
+		}
+		if (strcmp(toks[1], "boot_manifest") == 0) {
+			if (strcmp(toks[2], "off") != 0 &&
+			    strcmp(toks[2], "record") != 0 &&
+			    strcmp(toks[2], "enforce") != 0) {
+				fprintf(stderr, "%s:%d: invalid boot_manifest mode '%s' (expected off|record|enforce)\n",
+					file, line, toks[2]);
+				return -1;
+			}
+			op->kind = PR_OP_BOOT_MANIFEST;
+			snprintf(op->kern_line, sizeof(op->kern_line), "mode %s\n", toks[2]);
+			ctx->op_cnt++;
+			return 0;
+		}
+		fprintf(stderr, "%s:%d: unknown 'set' target '%s'\n",
+			file, line, toks[1]);
+		return -1;
 	}
 
 	/* 4. policy flush; */
@@ -522,15 +685,31 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 		return 0;
 	}
 
-	/* 6. file <path> label <lbl> [flags { local_only, user_private, vault }] [owner <uid>] [optional]; */
-	if (strcmp(toks[0], "file") == 0) {
-		if (ntok < 4) {
-			fprintf(stderr, "%s:%d: incomplete file statement\n", file, line);
+	/*
+	 * 6. file|label <path> [label] <lbl> [flags { local_only, user_private, vault, protected, hash_pinned, mls_tagged }]
+	 *    [owner <uid>] [sha256 <64-hex|auto>] [mls <sN[-sM][:cats]>] [optional];
+	 */
+	if (strcmp(toks[0], "file") == 0 || strcmp(toks[0], "label") == 0) {
+		if (ntok < 3) {
+			fprintf(stderr, "%s:%d: incomplete %s statement\n",
+				file, line, toks[0]);
 			return -1;
 		}
 		snprintf(op->target, sizeof(op->target), "%s", toks[1]);
 		uint32_t fflags = 0, owner_uid = 0;
-		for (int i = 2; i < ntok; i++) {
+		int start_i = 2;
+
+		if (strcmp(toks[0], "label") == 0 && strcmp(toks[2], "label") != 0 &&
+		    strncmp(toks[2], "obj:", 4) == 0) {
+			if (strlen(toks[2]) >= 32) {
+				fprintf(stderr, "%s:%d: file label too long\n", file, line);
+				return -1;
+			}
+			snprintf(op->label, sizeof(op->label), "%s", toks[2]);
+			start_i = 3;
+		}
+
+		for (int i = start_i; i < ntok; i++) {
 			if (strcmp(toks[i], "label") == 0 && i + 1 < ntok) {
 				if (strlen(toks[i + 1]) >= 32) {
 					fprintf(stderr, "%s:%d: file label too long\n",
@@ -547,6 +726,40 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 					return -1;
 				}
 				owner_uid = (uint32_t)u;
+			} else if (strcmp(toks[i], "sha256") == 0 && i + 1 < ntok) {
+				const char *hs = toks[++i];
+				op->v2_xattr = true;
+				fflags |= PRESSURE_FILE_HASH_PINNED;
+				if (strcmp(hs, "auto") == 0) {
+					op->sha256_auto = true;
+					op->has_sha256 = true;
+				} else {
+					if (!sure_hex_to_bytes32(hs, op->sha256_raw)) {
+						fprintf(stderr, "%s:%d: invalid sha256 '%s' (expected 64-char hex or 'auto')\n",
+							file, line, hs);
+						return -1;
+					}
+					sure_bytes32_to_hex(op->sha256_raw, op->sha256_hex);
+					op->has_sha256 = true;
+				}
+			} else if (strcmp(toks[i], "mls") == 0 && i + 1 < ntok) {
+				char mls_buf[128];
+				snprintf(mls_buf, sizeof(mls_buf), "%s", toks[++i]);
+				while (i + 2 < ntok && strcmp(toks[i + 1], ",") == 0 &&
+				       (toks[i + 2][0] == 'c' || toks[i + 2][0] == 'C')) {
+					size_t cur = strlen(mls_buf);
+					snprintf(mls_buf + cur, sizeof(mls_buf) - cur,
+						 ",%s", toks[i + 2]);
+					i += 2;
+				}
+				if (!sure_parse_mls_spec(mls_buf, &op->mls_min,
+							 &op->mls_max, &op->mls_cats)) {
+					fprintf(stderr, "%s:%d: invalid mls range '%s' (expected sN[-sM][:cats])\n",
+						file, line, mls_buf);
+					return -1;
+				}
+				op->v2_xattr = true;
+				fflags |= PRESSURE_FILE_MLS_TAGGED;
 			} else if (strcmp(toks[i], "flags") == 0 && i + 1 < ntok &&
 				   strcmp(toks[i + 1], "{") == 0) {
 				i += 2;
@@ -563,6 +776,10 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 						fflags |= PRESSURE_FILE_AUTHD_VAULT;
 					else if (strcmp(toks[i], "protected") == 0)
 						fflags |= PRESSURE_FILE_PROTECTED;
+					else if (strcmp(toks[i], "hash_pinned") == 0)
+						fflags |= PRESSURE_FILE_HASH_PINNED;
+					else if (strcmp(toks[i], "mls_tagged") == 0)
+						fflags |= PRESSURE_FILE_MLS_TAGGED;
 					else {
 						fprintf(stderr, "%s:%d: unknown file flag '%s'\n",
 							file, line, toks[i]);
@@ -591,6 +808,169 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 		op->kind = PR_OP_FILE_LABEL;
 		op->u1 = fflags;
 		op->u2 = owner_uid;
+		ctx->op_cnt++;
+		return 0;
+	}
+
+	/* 6b. transition <flush | [subject] <from> exec <obj:exe> -> <subj:to> ...>; */
+	if (strcmp(toks[0], "transition") == 0) {
+		if (ntok == 2 && strcmp(toks[1], "flush") == 0) {
+			op->kind = PR_OP_TRANS_FLUSH;
+			snprintf(op->kern_line, sizeof(op->kern_line), "flush\n");
+			ctx->op_cnt++;
+			return 0;
+		}
+		char from_s[32] = "*", exe_s[32] = "", to_s[32] = "";
+		unsigned int acct_t = PRESSURE_ACCT_DAEMON;
+		unsigned int fd_m = 1; /* PRESSURE_TRANS_FD_CRYPTO */
+		unsigned int set_mls = 0;
+		uint16_t mls_min = 0, mls_max = 0;
+		uint64_t mls_cats = 0;
+
+		for (int i = 1; i < ntok; i++) {
+			if (strcmp(toks[i], "subject") == 0 && i + 1 < ntok) {
+				snprintf(from_s, sizeof(from_s), "%s", toks[++i]);
+			} else if (strcmp(toks[i], "exec") == 0 && i + 1 < ntok) {
+				snprintf(exe_s, sizeof(exe_s), "%s", toks[++i]);
+			} else if ((strcmp(toks[i], "->") == 0 ||
+				    strcmp(toks[i], "to") == 0) && i + 1 < ntok) {
+				snprintf(to_s, sizeof(to_s), "%s", toks[++i]);
+			} else if (strcmp(toks[i], "type") == 0 && i + 1 < ntok) {
+				const char *ts = toks[++i];
+				if (strcmp(ts, "daemon") == 0)
+					acct_t = PRESSURE_ACCT_DAEMON;
+				else if (strcmp(ts, "system") == 0)
+					acct_t = PRESSURE_ACCT_SYSTEM;
+				else if (strcmp(ts, "human") == 0)
+					acct_t = PRESSURE_ACCT_HUMAN;
+				else {
+					fprintf(stderr, "%s:%d: invalid transition type '%s' (expected daemon|system|human)\n",
+						file, line, ts);
+					return -1;
+				}
+			} else if (strcmp(toks[i], "fd_crypto") == 0 && i + 1 < ntok) {
+				const char *fs = toks[++i];
+				if (strcmp(fs, "on") == 0 || strcmp(fs, "crypto") == 0 ||
+				    strcmp(fs, "1") == 0)
+					fd_m = 1;
+				else if (strcmp(fs, "posix") == 0 || strcmp(fs, "off") == 0 ||
+					 strcmp(fs, "2") == 0)
+					fd_m = 2;
+				else if (strcmp(fs, "inherit") == 0 || strcmp(fs, "0") == 0)
+					fd_m = 0;
+				else {
+					fprintf(stderr, "%s:%d: invalid transition fd_crypto '%s' (expected on|posix|inherit)\n",
+						file, line, fs);
+					return -1;
+				}
+			} else if (strcmp(toks[i], "mls") == 0 && i + 1 < ntok) {
+				if (!sure_parse_mls_spec(toks[++i], &mls_min,
+							 &mls_max, &mls_cats) ||
+				    mls_min != mls_max) {
+					fprintf(stderr, "%s:%d: invalid transition mls level '%s' (expected single sN[:cats])\n",
+						file, line, toks[i]);
+					return -1;
+				}
+				set_mls = 1;
+			} else {
+				fprintf(stderr, "%s:%d: unexpected token '%s' in transition\n",
+					file, line, toks[i]);
+				return -1;
+			}
+		}
+		if (!exe_s[0] || strncmp(exe_s, "obj:", 4) != 0 || strchr(exe_s, '*') ||
+		    !to_s[0] || strncmp(to_s, "subj:", 5) != 0 || strchr(to_s, '*') ||
+		    strcmp(to_s, "subj:boot") == 0 || strcmp(to_s, "subj:kernel") == 0 ||
+		    strcmp(to_s, "subj:pressure_authd") == 0 ||
+		    strcmp(to_s, "subj:sfw_worker") == 0) {
+			fprintf(stderr, "%s:%d: transition requires exact 'exec obj:...' and non-reserved '-> subj:...'\n",
+				file, line);
+			return -1;
+		}
+		op->kind = PR_OP_TRANS_RULE;
+		snprintf(op->kern_line, sizeof(op->kern_line),
+			 "%s %s %s %u %u %u %u %llx\n",
+			 from_s, exe_s, to_s, acct_t, fd_m, set_mls,
+			 (unsigned int)mls_min, (unsigned long long)mls_cats);
+		ctx->op_cnt++;
+		return 0;
+	}
+
+	/* 6c. boot_manifest <flush | mode <off|record|enforce>>; / boot_allow ...; */
+	if (strcmp(toks[0], "boot_manifest") == 0) {
+		if (ntok == 2 && strcmp(toks[1], "flush") == 0) {
+			op->kind = PR_OP_BOOT_MANIFEST;
+			snprintf(op->kern_line, sizeof(op->kern_line), "flush\n");
+			ctx->op_cnt++;
+			return 0;
+		}
+		if (ntok == 3 && strcmp(toks[1], "mode") == 0 &&
+		    (strcmp(toks[2], "off") == 0 || strcmp(toks[2], "record") == 0 ||
+		     strcmp(toks[2], "enforce") == 0)) {
+			op->kind = PR_OP_BOOT_MANIFEST;
+			snprintf(op->kern_line, sizeof(op->kern_line), "mode %s\n", toks[2]);
+			ctx->op_cnt++;
+			return 0;
+		}
+		fprintf(stderr, "%s:%d: expected 'boot_manifest <flush | mode off|record|enforce>;'\n",
+			file, line);
+		return -1;
+	}
+
+	if (strcmp(toks[0], "boot_allow") == 0) {
+		char exe_s[32] = "", tgt_s[64] = "";
+		uint32_t ev_mask = 0;
+
+		for (int i = 1; i < ntok; i++) {
+			if (strcmp(toks[i], "exe") == 0 && i + 1 < ntok) {
+				snprintf(exe_s, sizeof(exe_s), "%s", toks[++i]);
+			} else if (strcmp(toks[i], "target") == 0 && i + 1 < ntok) {
+				snprintf(tgt_s, sizeof(tgt_s), "%s", toks[++i]);
+			} else if (strcmp(toks[i], "events") == 0 && i + 1 < ntok) {
+				if (strcmp(toks[i + 1], "{") == 0) {
+					i += 2;
+					while (i < ntok && strcmp(toks[i], "}") != 0) {
+						if (strcmp(toks[i], ",") == 0) {
+							i++;
+							continue;
+						}
+						if (parse_ev_bit(toks[i], &ev_mask) < 0) {
+							fprintf(stderr, "%s:%d: unknown boot_allow event '%s'\n",
+								file, line, toks[i]);
+							return -1;
+						}
+						i++;
+					}
+					if (i >= ntok || strcmp(toks[i], "}") != 0) {
+						fprintf(stderr, "%s:%d: unclosed events '{'\n",
+							file, line);
+						return -1;
+					}
+				} else {
+					char *end = NULL;
+					unsigned long raw = strtoul(toks[++i], &end, 0);
+					if (end && *end == '\0' && raw != 0)
+						ev_mask |= (uint32_t)raw;
+					else if (parse_ev_bit(toks[i], &ev_mask) < 0) {
+						fprintf(stderr, "%s:%d: invalid boot_allow events '%s'\n",
+							file, line, toks[i]);
+						return -1;
+					}
+				}
+			} else {
+				fprintf(stderr, "%s:%d: unexpected token '%s' in boot_allow\n",
+					file, line, toks[i]);
+				return -1;
+			}
+		}
+		if (!exe_s[0] || !tgt_s[0] || ev_mask == 0) {
+			fprintf(stderr, "%s:%d: boot_allow requires 'exe', 'target', and 'events'\n",
+				file, line);
+			return -1;
+		}
+		op->kind = PR_OP_BOOT_MANIFEST;
+		snprintf(op->kern_line, sizeof(op->kern_line), "allow %s %s %x\n",
+			 exe_s, tgt_s, ev_mask);
 		ctx->op_cnt++;
 		return 0;
 	}
@@ -654,6 +1034,14 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				file, line, act);
 			return -1;
 		}
+#ifndef PRESSURE_BUILD_DESKTOP
+		if ((strcmp(obj, "obj:posix_fd_abi") == 0 && !(ev_mask & PEV_POSIX_FD)) ||
+		    strcmp(dev, "dev:tty1_helper") == 0) {
+			fprintf(stderr, "%s:%d: desktop session rule '%s' / '%s' is disabled in server builds\n",
+				file, line, obj, dev);
+			return -1;
+		}
+#endif
 		if ((ev_mask & (PEV_USERNS | PEV_USERNS_NESTED)) &&
 		    ((ev_mask != PEV_USERNS && ev_mask != PEV_USERNS_NESTED) || mprov != PRESSURE_PROV_AUTH_LOCAL ||
 		     strchr(subj, '*') || strchr(obj, '*') ||
@@ -704,7 +1092,7 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 			return -1;
 		}
 		unsigned int uid = 0, pmin = 0, pmax = 0;
-		char dst_s[80] = "*", dev_s[32] = "*";
+		char dst_s[80] = "*", dev_s[32] = "*", subj_s[32] = "*";
 		int mprov = -1;
 
 		for (int i = 3; i < ntok; i++) {
@@ -721,6 +1109,14 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 						return -1;
 					}
 				}
+			} else if (strcmp(toks[i], "subject") == 0 && i + 1 < ntok) {
+				const char *ss = toks[++i];
+				if (strcmp(ss, "*") != 0 && strncmp(ss, "subj:", 5) != 0) {
+					fprintf(stderr, "%s:%d: sfw_socket subject must be '*' or 'subj:...'\n",
+						file, line);
+					return -1;
+				}
+				snprintf(subj_s, sizeof(subj_s), "%s", ss);
 			} else if (strcmp(toks[i], "dst") == 0 && i + 1 < ntok) {
 				snprintf(dst_s, sizeof(dst_s), "%s", toks[++i]);
 			} else if (strcmp(toks[i], "ports") == 0 && i + 1 < ntok) {
@@ -760,14 +1156,14 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 		op->kind = PR_OP_SFW_SOCK_RULE;
 		if (fam == AF_INET6) {
 			snprintf(op->kern_line, sizeof(op->kern_line),
-				 "inet6 %.15s %d %u %s %s %u %u %s %d\n",
+				 "inet6 %.15s %d %u %s %s %u %u %s %d %s\n",
 				 act, dir, uid, ip_part, mp_part, pmin, pmax,
-				 dev_s, mprov);
+				 dev_s, mprov, subj_s);
 		} else {
 			snprintf(op->kern_line, sizeof(op->kern_line),
-				 "%.15s %d %u %s %s %u %u %s %d\n",
+				 "%.15s %d %u %s %s %u %u %s %d %s\n",
 				 act, dir, uid, ip_part, mp_part, pmin, pmax,
-				 dev_s, mprov);
+				 dev_s, mprov, subj_s);
 		}
 		ctx->op_cnt++;
 		return 0;
@@ -896,6 +1292,11 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 			return -1;
 		}
 		if (strcmp(dev_s, "dev:tty1_helper") == 0) {
+#ifndef PRESSURE_BUILD_DESKTOP
+			fprintf(stderr, "%s:%d: dev:tty1_helper is disabled in server builds\n",
+				file, line);
+			return -1;
+#else
 			uint32_t pair_ops = PUNIX_OP_SOCKETPAIR | PUNIX_OP_SEND | PUNIX_OP_RECV;
 			bool local_pair = !(op_mask & ~pair_ops) &&
 					  !strncmp(ep, "pair:", 5) &&
@@ -916,6 +1317,7 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 					file, line);
 				return -1;
 			}
+#endif
 		}
 		op->kind = PR_OP_UNIX_SOCK_RULE;
 		snprintf(op->kern_line, sizeof(op->kern_line),
@@ -1255,14 +1657,16 @@ static int write_kern_path(const char *path, const char *str)
 }
 
 struct file_xattr_bak {
-	char path[160];
+	char path[256];
 	bool had_xattr;
-	struct pressure_xattr_disk old_xd;
+	bool was_v2;
+	struct pressure_xattr_disk_v2 old_xd;
 };
 
 static int preflight_check_ops(const struct pr_ctx *ctx, bool *uses_sfw_pkt_out)
 {
-	bool uses_sfw_pkt = false;
+	bool uses_sfw_pkt = false, uses_unix = false, uses_trans = false;
+	bool uses_bm = false, uses_mode = false, uses_stage = false;
 
 	for (int i = 0; i < ctx->op_cnt; i++) {
 		const struct pr_compiled_op *op = &ctx->ops[i];
@@ -1274,6 +1678,16 @@ static int preflight_check_ops(const struct pr_ctx *ctx, bool *uses_sfw_pkt_out)
 		    op->kind == PR_OP_SFW_NAT_FLUSH ||
 		    op->kind == PR_OP_SFW_NAT_RULE)
 			uses_sfw_pkt = true;
+		if (op->kind == PR_OP_UNIX_SOCK_FLUSH || op->kind == PR_OP_UNIX_SOCK_RULE)
+			uses_unix = true;
+		if (op->kind == PR_OP_TRANS_FLUSH || op->kind == PR_OP_TRANS_RULE)
+			uses_trans = true;
+		if (op->kind == PR_OP_BOOT_MANIFEST)
+			uses_bm = true;
+		if (op->kind == PR_OP_MODE)
+			uses_mode = true;
+		if (op->kind == PR_OP_STAGE)
+			uses_stage = true;
 
 		if (op->optional)
 			continue;
@@ -1288,7 +1702,7 @@ static int preflight_check_ops(const struct pr_ctx *ctx, bool *uses_sfw_pkt_out)
 				return -1;
 			}
 		} else if (op->kind == PR_OP_NETDEV_RULE) {
-			char sysp[220];
+			char sysp[300];
 			snprintf(sysp, sizeof(sysp), "/sys/class/net/%s", op->target);
 			if (access(sysp, F_OK) != 0) {
 				fprintf(stderr, "%s:%d: preflight failed: netdev '%s' missing\n",
@@ -1312,15 +1726,25 @@ static int preflight_check_ops(const struct pr_ctx *ctx, bool *uses_sfw_pkt_out)
 		fprintf(stderr, "sure load: preflight failed: /sys/kernel/security/pressure/txn unavailable\n");
 		return 1;
 	}
-	for (int i = 0; i < ctx->op_cnt; i++) {
-		if (ctx->ops[i].kind == PR_OP_UNIX_SOCK_FLUSH ||
-		    ctx->ops[i].kind == PR_OP_UNIX_SOCK_RULE) {
-			if (access("/sys/kernel/security/pressure/unix_rules", F_OK) != 0) {
-				fprintf(stderr, "sure load: preflight failed: /sys/kernel/security/pressure/unix_rules unavailable\n");
-				return 1;
-			}
-			break;
-		}
+	if (uses_unix && access("/sys/kernel/security/pressure/unix_rules", F_OK) != 0) {
+		fprintf(stderr, "sure load: preflight failed: /sys/kernel/security/pressure/unix_rules unavailable\n");
+		return 1;
+	}
+	if (uses_trans && access("/sys/kernel/security/pressure/transitions", F_OK) != 0) {
+		fprintf(stderr, "sure load: preflight failed: /sys/kernel/security/pressure/transitions unavailable\n");
+		return 1;
+	}
+	if (uses_bm && access("/sys/kernel/security/pressure/boot_manifest", F_OK) != 0) {
+		fprintf(stderr, "sure load: preflight failed: /sys/kernel/security/pressure/boot_manifest unavailable\n");
+		return 1;
+	}
+	if (uses_mode && access("/sys/kernel/security/pressure/mode", F_OK) != 0) {
+		fprintf(stderr, "sure load: preflight failed: /sys/kernel/security/pressure/mode unavailable\n");
+		return 1;
+	}
+	if (uses_stage && access("/sys/kernel/security/pressure/stage", F_OK) != 0) {
+		fprintf(stderr, "sure load: preflight failed: /sys/kernel/security/pressure/stage unavailable\n");
+		return 1;
 	}
 	if ((uses_sfw_pkt || access("/proc/pressure_sfw", F_OK) == 0) &&
 	    access("/proc/pressure_sfw/txn", F_OK) != 0) {
@@ -1344,6 +1768,7 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 	bool uses_sfw_pkt = false, need_sfw_txn = false;
 	bool lsm_txn = false, sfw_txn = false;
 	bool lsm_committed = false, sfw_committed = false;
+	const char *deferred_stage = NULL;
 	struct file_xattr_bak *fbaks = NULL;
 	int fbak_cnt = 0;
 	int brc;
@@ -1397,13 +1822,30 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 			rc = write_kern_path("/sys/kernel/security/pressure/enforce",
 					     op->kern_line);
 			break;
+		case PR_OP_MODE:
+			rc = write_kern_path("/sys/kernel/security/pressure/mode",
+					     op->kern_line);
+			break;
+		case PR_OP_STAGE:
+			/* Deferred until after two-phase commit completes! */
+			deferred_stage = op->kern_line;
+			break;
 		case PR_OP_POLICY_FLUSH:
 		case PR_OP_POLICY_RULE:
 			rc = write_kern_path("/sys/kernel/security/pressure/policy",
 					     op->kern_line);
 			break;
+		case PR_OP_TRANS_FLUSH:
+		case PR_OP_TRANS_RULE:
+			rc = write_kern_path("/sys/kernel/security/pressure/transitions",
+					     op->kern_line);
+			break;
+		case PR_OP_BOOT_MANIFEST:
+			rc = write_kern_path("/sys/kernel/security/pressure/boot_manifest",
+					     op->kern_line);
+			break;
 		case PR_OP_DEV_RULE: {
-			char cmd[220];
+			char cmd[300];
 			unsigned int maj = 0, min = 0;
 			struct stat st;
 			if (sscanf(op->target, "%u:%u", &maj, &min) == 2) {
@@ -1426,7 +1868,7 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 			break;
 		}
 		case PR_OP_NETDEV_RULE: {
-			char cmd[220];
+			char cmd[300];
 			snprintf(cmd, sizeof(cmd), "net %s %s %u %s %u\n",
 				 op->target, op->label, op->u1, op->prov, op->u2);
 			rc = write_kern_path("/sys/kernel/security/pressure/devices", cmd);
@@ -1449,24 +1891,70 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 			snprintf(bk->path, sizeof(bk->path), "%s", op->target);
 			ssize_t xsz = getxattr(op->target, XATTR_NAME_PRESSURE,
 					       &bk->old_xd, sizeof(bk->old_xd));
-			bk->had_xattr = (xsz == (ssize_t)sizeof(bk->old_xd) &&
+			bk->was_v2 = (xsz == (ssize_t)sizeof(struct pressure_xattr_disk_v2) &&
+				      bk->old_xd.magic == PRESSURE_XATTR_MAGIC_V2);
+			bk->had_xattr = bk->was_v2 ||
+					(xsz == (ssize_t)sizeof(struct pressure_xattr_disk) &&
 					 bk->old_xd.magic == PRESSURE_XATTR_MAGIC);
 
-			struct pressure_xattr_disk xd = {
-				.magic = PRESSURE_XATTR_MAGIC,
-				.flags = op->u1,
-				.file_pub_id = ((uint64_t)rand() << 32) |
-					       (uint64_t)rand() | 1ULL,
-				.owner_pub_uid = op->u2,
-			};
-			snprintf(xd.label, sizeof(xd.label), "%s", op->label);
-			(void)setxattr(op->target, XATTR_NAME_PRESSURE, &xd,
-				       sizeof(xd), 0);
+			if (op->v2_xattr) {
+				uint8_t sha_raw[32] = { 0 };
+				char sha_hex[68] = "-";
 
-			char cmd[256];
-			snprintf(cmd, sizeof(cmd), "%x %u %s %s\n",
-				 op->u1, op->u2, op->label, op->target);
-			rc = write_kern_path("/sys/kernel/security/pressure/label_path", cmd);
+				if (op->sha256_auto) {
+					if (sure_sha256_file(op->target, sha_raw, sha_hex) < 0) {
+						fprintf(stderr, "%s:%d: cannot hash '%s'\n",
+							op->src_file, op->line, op->target);
+						rc = -EIO;
+						break;
+					}
+				} else if (op->has_sha256) {
+					memcpy(sha_raw, op->sha256_raw, 32);
+					snprintf(sha_hex, sizeof(sha_hex), "%s", op->sha256_hex);
+				}
+
+				struct pressure_xattr_disk_v2 xd2 = {
+					.magic = PRESSURE_XATTR_MAGIC_V2,
+					.flags = op->u1,
+					.file_pub_id = ((uint64_t)rand() << 32) |
+						       (uint64_t)rand() | 1ULL,
+					.owner_pub_uid = op->u2,
+					.mls_min_level = op->mls_min,
+					.mls_max_level = op->mls_max ? op->mls_max : op->mls_min,
+					.mls_cats = op->mls_cats,
+				};
+				if (op->has_sha256)
+					memcpy(xd2.sha256, sha_raw, 32);
+				snprintf(xd2.label, sizeof(xd2.label), "%s", op->label);
+				(void)setxattr(op->target, XATTR_NAME_PRESSURE, &xd2,
+					       sizeof(xd2), 0);
+
+				char cmd[480];
+				snprintf(cmd, sizeof(cmd),
+					 "v2 %x %u %u %u %llx %s %s %s\n",
+					 op->u1, op->u2,
+					 (unsigned int)xd2.mls_min_level,
+					 (unsigned int)xd2.mls_max_level,
+					 (unsigned long long)xd2.mls_cats,
+					 sha_hex, op->label, op->target);
+				rc = write_kern_path("/sys/kernel/security/pressure/label_path", cmd);
+			} else {
+				struct pressure_xattr_disk xd = {
+					.magic = PRESSURE_XATTR_MAGIC,
+					.flags = op->u1,
+					.file_pub_id = ((uint64_t)rand() << 32) |
+						       (uint64_t)rand() | 1ULL,
+					.owner_pub_uid = op->u2,
+				};
+				snprintf(xd.label, sizeof(xd.label), "%s", op->label);
+				(void)setxattr(op->target, XATTR_NAME_PRESSURE, &xd,
+					       sizeof(xd), 0);
+
+				char cmd[360];
+				snprintf(cmd, sizeof(cmd), "%x %u %s %s\n",
+					 op->u1, op->u2, op->label, op->target);
+				rc = write_kern_path("/sys/kernel/security/pressure/label_path", cmd);
+			}
 			break;
 		}
 		case PR_OP_SFW_SOCK_FLUSH:
@@ -1538,6 +2026,18 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 		sfw_committed = true;
 	}
 
+	/* Phase 3: Apply irreversible boot_sealed stage AFTER policy commit */
+	if (deferred_stage) {
+		int src = write_kern_path("/sys/kernel/security/pressure/stage",
+					  deferred_stage);
+		if (src < 0) {
+			fprintf(stderr, "sure load: failed sealing boot stage: %s\n",
+				strerror(-src));
+			free(fbaks);
+			return 1;
+		}
+	}
+
 	free(fbaks);
 	return 0;
 
@@ -1547,16 +2047,33 @@ rollback: {
 			       (lsm_committed != sfw_committed));
 
 	for (int k = fbak_cnt - 1; k >= 0; k--) {
-		char rcmd[256];
+		char rcmd[480];
 		if (fbaks[k].had_xattr) {
+			size_t bsz = fbaks[k].was_v2 ?
+				     sizeof(struct pressure_xattr_disk_v2) :
+				     sizeof(struct pressure_xattr_disk);
 			if (setxattr(fbaks[k].path, XATTR_NAME_PRESSURE,
-				     &fbaks[k].old_xd, sizeof(fbaks[k].old_xd), 0) < 0 &&
+				     &fbaks[k].old_xd, bsz, 0) < 0 &&
 			    errno != EOPNOTSUPP)
 				rb_errs++;
-			snprintf(rcmd, sizeof(rcmd), "%x %u %.31s %s\n",
-				 fbaks[k].old_xd.flags,
-				 fbaks[k].old_xd.owner_pub_uid,
-				 fbaks[k].old_xd.label, fbaks[k].path);
+			if (fbaks[k].was_v2) {
+				char shex[68] = "-";
+				if (fbaks[k].old_xd.flags & PRESSURE_FILE_HASH_PINNED)
+					sure_bytes32_to_hex(fbaks[k].old_xd.sha256, shex);
+				snprintf(rcmd, sizeof(rcmd),
+					 "v2 %x %u %u %u %llx %s %.31s %s\n",
+					 fbaks[k].old_xd.flags,
+					 fbaks[k].old_xd.owner_pub_uid,
+					 (unsigned int)fbaks[k].old_xd.mls_min_level,
+					 (unsigned int)fbaks[k].old_xd.mls_max_level,
+					 (unsigned long long)fbaks[k].old_xd.mls_cats,
+					 shex, fbaks[k].old_xd.label, fbaks[k].path);
+			} else {
+				snprintf(rcmd, sizeof(rcmd), "%x %u %.31s %s\n",
+					 fbaks[k].old_xd.flags,
+					 fbaks[k].old_xd.owner_pub_uid,
+					 fbaks[k].old_xd.label, fbaks[k].path);
+			}
 		} else {
 			if (removexattr(fbaks[k].path, XATTR_NAME_PRESSURE) < 0 &&
 			    errno != ENODATA && errno != EOPNOTSUPP)

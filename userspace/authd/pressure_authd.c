@@ -1767,8 +1767,16 @@ static void handle_client(int cfd)
 	}
 	case AUTHD_REQ_LOGOUT: {
 		char cmd[64];
-		snprintf(cmd, sizeof(cmd), "release_pid %d\n",
-			 req.target_pid > 0 ? req.target_pid : (int)peer.pid);
+		int target;
+
+		if (peer.uid != 0 && req.target_pid > 0 &&
+		    req.target_pid != (int32_t)peer.pid) {
+			resp.status = -EPERM;
+			break;
+		}
+		target = (peer.uid == 0 && req.target_pid > 0) ?
+			 req.target_pid : (int)peer.pid;
+		snprintf(cmd, sizeof(cmd), "release_pid %d\n", target);
 		resp.status = secfs_write("auth_grant", cmd);
 		break;
 	}
@@ -1954,6 +1962,7 @@ int main(int argc, char **argv)
 
 	rc = 0;
 	while (g_running) {
+		struct timeval io_tv = { .tv_sec = 2, .tv_usec = 0 };
 		int cfd = accept(sfd, NULL, NULL);
 		if (cfd < 0) {
 			if (errno == EINTR)
@@ -1962,6 +1971,10 @@ int main(int argc, char **argv)
 			rc = 1;
 			break;
 		}
+		(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_tv,
+				 sizeof(io_tv));
+		(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_tv,
+				 sizeof(io_tv));
 		handle_client(cfd);
 		close(cfd);
 	}
