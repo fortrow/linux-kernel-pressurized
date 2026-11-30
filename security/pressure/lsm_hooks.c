@@ -30,6 +30,7 @@
 #include <net/inet_sock.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
+#include <uapi/linux/bpf.h>
 #include <uapi/linux/lsm.h>
 #include "pressure.h"
 
@@ -108,6 +109,7 @@ static int pressure_ptrace_access_check(struct task_struct *child,
 	const struct pressure_cred_blob *tcb;
 	u8 prov = pressure_effective_prov(current, cred);
 	bool target_is_authd = false;
+	bool same_domain = false;
 	bool noaudit = (mode & PTRACE_MODE_NOAUDIT) != 0;
 
 	if (current->flags & PF_KTHREAD)
@@ -123,6 +125,8 @@ static int pressure_ptrace_access_check(struct task_struct *child,
 	    (READ_ONCE(pressure_authd_pid) > 0 &&
 	     task_tgid_nr(child) == READ_ONCE(pressure_authd_pid)))
 		target_is_authd = true;
+	if (cb && tcb && !strcmp(cb->label, tcb->label))
+		same_domain = true;
 	rcu_read_unlock();
 
 	/* Hard-stop any ptrace / process_vm / /proc/pid/mem access to pressure-authd */
@@ -135,12 +139,14 @@ static int pressure_ptrace_access_check(struct task_struct *child,
 	}
 
 	/*
-	 * Block outward-facing REMOTE tasks and confined daemons from hijacking
-	 * or inspecting other processes (including untainted same-UID siblings!).
+	 * Block outward-facing REMOTE tasks, confined daemons, and cross-domain
+	 * confined tasks (e.g. press exec / transitioned apps) from hijacking or
+	 * stealing FDs (pidfd_getfd) from other same-UID processes.
 	 */
 	if (prov == PRESSURE_PROV_REMOTE ||
 	    ((mode & PTRACE_MODE_ATTACH) && cb &&
-	     cb->account_type == PRESSURE_ACCT_DAEMON)) {
+	     (cb->account_type == PRESSURE_ACCT_DAEMON ||
+	      (cb->confined && !same_domain)))) {
 		if (!noaudit)
 			pressure_record_violation(current, PVIO_PTRACE_BLOCKED,
 						  task_tgid_nr(child),
@@ -206,9 +212,12 @@ static int pressure_task_kill(struct task_struct *p,
 		target_is_authd = true;
 	if (scb && tcb && !strcmp(scb->label, tcb->label))
 		same_domain = true;
-	if (!cred && p->real_parent &&
-	    same_thread_group(rcu_dereference(p->real_parent), current))
-		parent_to_child = true;
+	if (!cred) {
+		struct task_struct *rp = rcu_dereference(p->real_parent);
+
+		if (rp && same_thread_group(rp, current))
+			parent_to_child = true;
+	}
 	rcu_read_unlock();
 
 	/* Hard-stop SIGKILL/SIGSTOP/signals against pressure-authd */
@@ -250,10 +259,100 @@ static bool caller_may_load_kernel_code(void)
 	if (pressure_effective_prov(current, cred) == PRESSURE_PROV_REMOTE)
 		return false;
 	if (cb && (cb->confined || cb->account_type == PRESSURE_ACCT_DAEMON ||
-		   cb->account_type == PRESSURE_ACCT_HUMAN))
+		   cb->account_type == PRESSURE_ACCT_HUMAN ||
+		   cb->account_type == PRESSURE_ACCT_AUTHD))
 		return false;
-	return capable(CAP_SYS_MODULE) || capable(CAP_SYS_BOOT);
+	if (READ_ONCE(pressure_stage) == PRESSURE_STAGE_BOOT_SEALED &&
+	    !pressure_caller_is_local_admin())
+		return false;
+	return capable(CAP_SYS_MODULE) || capable(CAP_SYS_BOOT) ||
+	       capable(CAP_BPF);
 }
+
+#ifdef CONFIG_BPF_SYSCALL
+static int pressure_bpf(int cmd, union bpf_attr *attr, unsigned int size,
+			bool kernel)
+{
+	const struct cred *cred = current_cred();
+
+	(void)attr;
+	(void)size;
+	if (kernel || (current->flags & PF_KTHREAD))
+		return 0;
+
+	if (pressure_effective_prov(current, cred) == PRESSURE_PROV_REMOTE) {
+		pressure_record_violation(current, PVIO_MODULE_LOAD_BLOCKED,
+					  (u32)cmd, "remote_bpf_blocked");
+		return READ_ONCE(pressure_enforce) ? -EPERM : 0;
+	}
+
+	if (cmd == BPF_PROG_LOAD || cmd == BPF_LINK_CREATE ||
+	    cmd == BPF_BTF_LOAD) {
+		if (!pressure_caller_is_local_admin()) {
+			pressure_record_violation(current,
+						  PVIO_MODULE_LOAD_BLOCKED,
+						  (u32)cmd,
+						  "bpf_prog_load_blocked");
+			if (READ_ONCE(pressure_enforce))
+				return -EPERM;
+		}
+	}
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_IO_URING
+static int pressure_uring_allowed(void)
+{
+	const struct cred *cred = current_cred();
+
+	if (current->flags & PF_KTHREAD)
+		return 0;
+	if (pressure_effective_prov(current, cred) == PRESSURE_PROV_REMOTE) {
+		pressure_record_violation(current, PVIO_POLICY_DENY, 0,
+					  "remote_io_uring_blocked");
+		return READ_ONCE(pressure_enforce) ? -EPERM : 0;
+	}
+	/*
+	 * Prevent io_uring registered fixed-file arrays (IOSQE_FIXED_FILE) from
+	 * bypassing 30-bit encrypted FD tokens!
+	 */
+	if (current->files && READ_ONCE(current->files->pressure_fd_mode)) {
+		pressure_record_violation(current, PVIO_BAD_FD_TOKEN, 0,
+					  "fd_crypto_io_uring_blocked");
+		return READ_ONCE(pressure_enforce) ? -EPERM : 0;
+	}
+	return 0;
+}
+
+static int pressure_uring_sqpoll(void)
+{
+	if (current->flags & PF_KTHREAD)
+		return 0;
+	if (!pressure_caller_is_local_admin()) {
+		pressure_record_violation(current, PVIO_POLICY_DENY, 0,
+					  "uring_sqpoll_blocked");
+		return READ_ONCE(pressure_enforce) ? -EPERM : 0;
+	}
+	return 0;
+}
+
+static int pressure_uring_override_creds(const struct cred *new)
+{
+	const struct cred *cur = current_cred();
+	const struct pressure_cred_blob *cb = pressure_cred(cur);
+
+	if ((current->flags & PF_KTHREAD) || new == cur)
+		return 0;
+	if (pressure_effective_prov(current, cur) == PRESSURE_PROV_REMOTE ||
+	    (cb && cb->confined)) {
+		pressure_record_violation(current, PVIO_UNAUTHORIZED_SETUID, 0,
+					  "uring_override_creds_blocked");
+		return READ_ONCE(pressure_enforce) ? -EPERM : 0;
+	}
+	return 0;
+}
+#endif
 
 static int pressure_kernel_read_file(struct file *file,
 				     enum kernel_read_file_id id,
@@ -2361,6 +2460,14 @@ static struct security_hook_list pressure_hooks[] __ro_after_init = {
 	LSM_HOOK_INIT(task_kill, pressure_task_kill),
 	LSM_HOOK_INIT(kernel_read_file, pressure_kernel_read_file),
 	LSM_HOOK_INIT(kernel_load_data, pressure_kernel_load_data),
+#ifdef CONFIG_BPF_SYSCALL
+	LSM_HOOK_INIT(bpf, pressure_bpf),
+#endif
+#ifdef CONFIG_IO_URING
+	LSM_HOOK_INIT(uring_allowed, pressure_uring_allowed),
+	LSM_HOOK_INIT(uring_sqpoll, pressure_uring_sqpoll),
+	LSM_HOOK_INIT(uring_override_creds, pressure_uring_override_creds),
+#endif
 	LSM_HOOK_INIT(userns_create, pressure_userns_create),
 	LSM_HOOK_INIT(task_free, pressure_task_free),
 	LSM_HOOK_INIT(task_fix_setuid, pressure_task_fix_setuid),

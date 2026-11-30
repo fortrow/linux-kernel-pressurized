@@ -67,6 +67,7 @@ bool pressure_caller_is_local_admin(void)
 		return false;
 	return capable(CAP_MAC_ADMIN) || capable(CAP_SYS_ADMIN);
 }
+EXPORT_SYMBOL_GPL(pressure_caller_is_local_admin);
 
 static bool caller_is_local_admin(void)
 {

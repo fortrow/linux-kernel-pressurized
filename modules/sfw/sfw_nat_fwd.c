@@ -44,11 +44,13 @@
 extern int pressure_register_sfw_pkt_hook(sfw_pkt_hook_t fn);
 extern int pressure_register_sfw_pkt6_hook(sfw_pkt_hook_t fn);
 extern bool pressure_lookup_netdev_label(int ifindex, char *label_out);
+extern bool pressure_caller_is_local_admin(void);
 
-#define SFW_MAX_CHAIN_RULES	256
-#define SFW_MAX_NAT_RULES	128
-#define SFW_MAX_CT_ENTRIES	2048
-#define SFW_CT_TIMEOUT_JIFFIES	(120 * HZ)
+#define SFW_MAX_CHAIN_RULES		256
+#define SFW_MAX_NAT_RULES		128
+#define SFW_MAX_CT_ENTRIES		2048
+#define SFW_CT_TIMEOUT_JIFFIES		(120 * HZ)
+#define SFW_CT_UNREPLIED_JIFFIES	(15 * HZ)
 
 enum sfw_nat_type {
 	SFW_NAT_NONE = 0,
@@ -674,6 +676,76 @@ static int reroute_output_skb6(struct net *net, struct sock *sk,
 	return 0;
 }
 
+static inline bool ct_entry_expired(const struct sfw_ct_entry *ct, u64 now)
+{
+	u64 ttl = ct->seen_reply ? SFW_CT_TIMEOUT_JIFFIES :
+				   SFW_CT_UNREPLIED_JIFFIES;
+	return time_after64(now, ct->updated_jiffies + ttl);
+}
+
+static inline bool ct6_entry_expired(const struct sfw_ct6_entry *ct, u64 now)
+{
+	u64 ttl = ct->seen_reply ? SFW_CT_TIMEOUT_JIFFIES :
+				   SFW_CT_UNREPLIED_JIFFIES;
+	return time_after64(now, ct->updated_jiffies + ttl);
+}
+
+static void evict_ct4_if_full_locked(void)
+{
+	struct sfw_ct_entry *ct, *oldest_unrep = NULL;
+	struct hlist_node *tmp;
+	u64 now = get_jiffies_64();
+	int bkt;
+
+	hash_for_each_safe(ct_orig_ht, bkt, tmp, ct, orig_node) {
+		if (ct_entry_expired(ct, now)) {
+			hash_del(&ct->orig_node);
+			hash_del(&ct->reply_node);
+			kfree(ct);
+			ct_count--;
+		} else if (!ct->seen_reply &&
+			   (!oldest_unrep ||
+			    time_before64(ct->updated_jiffies,
+					  oldest_unrep->updated_jiffies))) {
+			oldest_unrep = ct;
+		}
+	}
+	if (ct_count >= SFW_MAX_CT_ENTRIES && oldest_unrep) {
+		hash_del(&oldest_unrep->orig_node);
+		hash_del(&oldest_unrep->reply_node);
+		kfree(oldest_unrep);
+		ct_count--;
+	}
+}
+
+static void evict_ct6_if_full_locked(void)
+{
+	struct sfw_ct6_entry *ct, *oldest_unrep = NULL;
+	struct hlist_node *tmp;
+	u64 now = get_jiffies_64();
+	int bkt;
+
+	hash_for_each_safe(ct6_orig_ht, bkt, tmp, ct, orig_node) {
+		if (ct6_entry_expired(ct, now)) {
+			hash_del(&ct->orig_node);
+			hash_del(&ct->reply_node);
+			kfree(ct);
+			ct6_count--;
+		} else if (!ct->seen_reply &&
+			   (!oldest_unrep ||
+			    time_before64(ct->updated_jiffies,
+					  oldest_unrep->updated_jiffies))) {
+			oldest_unrep = ct;
+		}
+	}
+	if (ct6_count >= SFW_MAX_CT_ENTRIES && oldest_unrep) {
+		hash_del(&oldest_unrep->orig_node);
+		hash_del(&oldest_unrep->reply_node);
+		kfree(oldest_unrep);
+		ct6_count--;
+	}
+}
+
 static struct sfw_ct_entry *lookup_ct_locked(const struct sfw_tuple *t,
 					     bool *is_reply)
 {
@@ -683,7 +755,7 @@ static struct sfw_ct_entry *lookup_ct_locked(const struct sfw_tuple *t,
 
 	hash_for_each_possible_safe(ct_orig_ht, ct, tmp, orig_node,
 				    hash_tuple(t)) {
-		if (time_after64(now, ct->updated_jiffies + SFW_CT_TIMEOUT_JIFFIES)) {
+		if (ct_entry_expired(ct, now)) {
 			hash_del(&ct->orig_node);
 			hash_del(&ct->reply_node);
 			kfree(ct);
@@ -698,6 +770,13 @@ static struct sfw_ct_entry *lookup_ct_locked(const struct sfw_tuple *t,
 
 	hash_for_each_possible_safe(ct_reply_ht, ct, tmp, reply_node,
 				    hash_tuple(t)) {
+		if (ct_entry_expired(ct, now)) {
+			hash_del(&ct->orig_node);
+			hash_del(&ct->reply_node);
+			kfree(ct);
+			ct_count--;
+			continue;
+		}
 		if (reply_tuple_matches(ct, t)) {
 			*is_reply = true;
 			return ct;
@@ -712,6 +791,8 @@ static struct sfw_ct_entry *create_ct_locked(const struct sfw_tuple *orig,
 {
 	struct sfw_ct_entry *ct;
 
+	if (ct_count >= SFW_MAX_CT_ENTRIES)
+		evict_ct4_if_full_locked();
 	if (ct_count >= SFW_MAX_CT_ENTRIES)
 		return NULL;
 	ct = kzalloc(sizeof(*ct), GFP_ATOMIC);
@@ -736,7 +817,7 @@ static struct sfw_ct6_entry *lookup_ct6_locked(const struct sfw_tuple6 *t,
 
 	hash_for_each_possible_safe(ct6_orig_ht, ct, tmp, orig_node,
 				    hash_tuple6(t)) {
-		if (time_after64(now, ct->updated_jiffies + SFW_CT_TIMEOUT_JIFFIES)) {
+		if (ct6_entry_expired(ct, now)) {
 			hash_del(&ct->orig_node);
 			hash_del(&ct->reply_node);
 			kfree(ct);
@@ -751,6 +832,13 @@ static struct sfw_ct6_entry *lookup_ct6_locked(const struct sfw_tuple6 *t,
 
 	hash_for_each_possible_safe(ct6_reply_ht, ct, tmp, reply_node,
 				    hash_tuple6(t)) {
+		if (ct6_entry_expired(ct, now)) {
+			hash_del(&ct->orig_node);
+			hash_del(&ct->reply_node);
+			kfree(ct);
+			ct6_count--;
+			continue;
+		}
 		if (reply_tuple6_matches(ct, t)) {
 			*is_reply = true;
 			return ct;
@@ -765,6 +853,8 @@ static struct sfw_ct6_entry *create_ct6_locked(const struct sfw_tuple6 *orig,
 {
 	struct sfw_ct6_entry *ct;
 
+	if (ct6_count >= SFW_MAX_CT_ENTRIES)
+		evict_ct6_if_full_locked();
 	if (ct6_count >= SFW_MAX_CT_ENTRIES)
 		return NULL;
 	ct = kzalloc(sizeof(*ct), GFP_ATOMIC);
@@ -1620,7 +1710,7 @@ static ssize_t nat_proc_write(struct file *file, const char __user *ubuf,
 	unsigned long flags;
 	u16 fam = 0;
 
-	if (!capable(CAP_NET_ADMIN))
+	if (!pressure_caller_is_local_admin() || !capable(CAP_NET_ADMIN))
 		return -EPERM;
 	if (count == 0 || count >= sizeof(kbuf))
 		return -EINVAL;
@@ -1761,7 +1851,7 @@ static ssize_t chains_proc_write(struct file *file, const char __user *ubuf,
 	u16 fam = 0;
 	int cid;
 
-	if (!capable(CAP_NET_ADMIN))
+	if (!pressure_caller_is_local_admin() || !capable(CAP_NET_ADMIN))
 		return -EPERM;
 	if (count == 0 || count >= sizeof(kbuf))
 		return -EINVAL;
@@ -1960,7 +2050,7 @@ static ssize_t sfw_txn_proc_write(struct file *file, const char __user *ubuf,
 	char kbuf[32], *cmd;
 	unsigned long flags;
 
-	if (!capable(CAP_NET_ADMIN))
+	if (!pressure_caller_is_local_admin() || !capable(CAP_NET_ADMIN))
 		return -EPERM;
 	if (count == 0 || count >= sizeof(kbuf))
 		return -EINVAL;

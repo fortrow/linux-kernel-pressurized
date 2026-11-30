@@ -16,10 +16,46 @@
 #include <sys/un.h>
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
+#include <sys/random.h>
+#include <time.h>
 
 #include "../../include/uapi/linux/sfw.h"
 #include "policy_parser.h"
 #include "sure_sha256.h"
+
+static uint64_t sure_csprng_pub_id(void)
+{
+	uint64_t v = 0;
+
+	if (getrandom(&v, sizeof(v), 0) != (ssize_t)sizeof(v))
+		v = ((uint64_t)getpid() << 32) ^ (uint64_t)time(NULL);
+	return v | 1ULL;
+}
+
+static bool sure_valid_abs_path(const char *s)
+{
+	if (!s || s[0] != '/')
+		return false;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		if (*p < 0x20 || *p == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+static bool sure_valid_token_label(const char *s)
+{
+	size_t len = s ? strlen(s) : 0;
+
+	if (len == 0 || len >= 32)
+		return false;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (c <= 0x20 || c >= 0x7f)
+			return false;
+	}
+	return true;
+}
 
 static void dump_secfs(const char *node, const char *header)
 {
@@ -397,6 +433,11 @@ int main(int argc, char **argv)
 		uint8_t sha_raw[32] = { 0 };
 		char sha_hex[68] = "-";
 
+		if (!sure_valid_abs_path(path) || !sure_valid_token_label(label)) {
+			fprintf(stderr, "sure file-label: invalid path or label\n");
+			return 1;
+		}
+
 		for (int i = 4; i < argc; i++) {
 			if (strcmp(argv[i], "--local-only") == 0)
 				flags |= PRESSURE_FILE_LOCAL_ONLY;
@@ -439,7 +480,7 @@ int main(int argc, char **argv)
 			struct pressure_xattr_disk_v2 xd2 = {
 				.magic = PRESSURE_XATTR_MAGIC_V2,
 				.flags = flags,
-				.file_pub_id = ((uint64_t)rand() << 32) | (uint64_t)rand() | 1ULL,
+				.file_pub_id = sure_csprng_pub_id(),
 				.owner_pub_uid = owner_uid,
 				.mls_min_level = mls_min,
 				.mls_max_level = mls_max ? mls_max : mls_min,
@@ -461,7 +502,7 @@ int main(int argc, char **argv)
 			struct pressure_xattr_disk xd = {
 				.magic = PRESSURE_XATTR_MAGIC,
 				.flags = flags,
-				.file_pub_id = ((uint64_t)rand() << 32) | (uint64_t)rand() | 1ULL,
+				.file_pub_id = sure_csprng_pub_id(),
 				.owner_pub_uid = owner_uid,
 			};
 			snprintf(xd.label, sizeof(xd.label), "%s", label);
