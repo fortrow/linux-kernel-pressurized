@@ -440,7 +440,8 @@ static int pressure_task_fix_setuid(struct cred *new, const struct cred *old,
 			pressure_taint_task_remote(current);
 
 		if (tk.account_type == PRESSURE_ACCT_HUMAN &&
-		    ncb->provenance == PRESSURE_PROV_AUTH_LOCAL)
+		    ncb->provenance == PRESSURE_PROV_AUTH_LOCAL &&
+		    READ_ONCE(pressure_stage) == PRESSURE_STAGE_PRELOGIN)
 			WRITE_ONCE(pressure_stage, PRESSURE_STAGE_POSTLOGIN);
 
 		/* ABI selection never converts an already tokenized file table. */
@@ -494,6 +495,8 @@ static int pressure_task_fix_setgid(struct cred *new, const struct cred *old,
 	return READ_ONCE(pressure_enforce) ? -EPERM : 0;
 }
 
+static void pressure_d_instantiate(struct dentry *dentry, struct inode *inode);
+
 static int pressure_bprm_creds_for_exec(struct linux_binprm *bprm)
 {
 	const struct cred *old = current_cred();
@@ -509,8 +512,10 @@ static int pressure_bprm_creds_for_exec(struct linux_binprm *bprm)
 		return 0;
 
 	ncb->pending_fd_mode = PRESSURE_TRANS_FD_INHERIT;
-	if (bprm->file->f_path.dentry && !ib->initialized)
+	if (bprm->file->f_path.dentry && !ib->initialized) {
+		pressure_d_instantiate(bprm->file->f_path.dentry, inode);
 		pressure_refresh_inode_xattr(bprm->file->f_path.dentry, inode);
+	}
 
 	from_subj = (ocb && ocb->label[0]) ? ocb->label : "subj:boot";
 	if (ib->label[0] &&
@@ -548,8 +553,11 @@ static void pressure_bprm_committing_creds(const struct linux_binprm *bprm)
 	ncb = pressure_cred(bprm->cred);
 	if (!ncb)
 		return;
-	if (ncb->pending_fd_mode == PRESSURE_TRANS_FD_CRYPTO &&
-	    !pressure_posix_fd_allowed(bprm->cred))
+	/*
+	 * Explicit `transition ... fd_crypto on` always enables FD token
+	 * encryption (`fd_crypto off` selects PRESSURE_TRANS_FD_POSIX).
+	 */
+	if (ncb->pending_fd_mode == PRESSURE_TRANS_FD_CRYPTO)
 		pressure_enable_task_fd_crypto(current);
 }
 
@@ -685,8 +693,13 @@ static void pressure_d_instantiate(struct dentry *dentry, struct inode *inode)
 		return;
 	}
 
-	/* Inherit user/daemon private data protection from parent directory! */
-	if (!ib->initialized && dentry && !IS_ROOT(dentry)) {
+	/*
+	 * Inherit user/daemon private data protection from parent directory as
+	 * an atomic fallback; leave ib->initialized false until a sleepable
+	 * hook checks whether the child inode carries its own disk xattr.
+	 */
+	if (!ib->initialized && !ib->parent_inherited &&
+	    dentry && !IS_ROOT(dentry)) {
 		parent = dget_parent(dentry);
 		if (parent && d_inode(parent)) {
 			struct pressure_inode_blob *pib =
@@ -695,11 +708,11 @@ static void pressure_d_instantiate(struct dentry *dentry, struct inode *inode)
 						  PRESSURE_FILE_LOCAL_ONLY |
 						  PRESSURE_FILE_AUTHD_VAULT |
 						  PRESSURE_FILE_PROTECTED))) {
-				ib->flags |= pib->flags;
+				ib->flags |= pib->flags & PRESSURE_XATTR_FLAG_MASK;
 				ib->owner_pub_uid = pib->owner_pub_uid;
 				ib->owner_kpriv_uid = pib->owner_kpriv_uid;
 				strscpy(ib->label, pib->label, sizeof(ib->label));
-				ib->initialized = true;
+				ib->parent_inherited = true;
 			}
 		}
 		dput(parent);
@@ -1283,7 +1296,13 @@ static int pressure_mmap_file(struct file *file, unsigned long reqprot,
 	}
 	if (file) {
 		struct inode *inode = file_inode(file);
+		struct pressure_inode_blob *ib = pressure_inode(inode);
 		u32 ev = 0;
+
+		if (file->f_path.dentry && ib && !ib->initialized) {
+			pressure_d_instantiate(file->f_path.dentry, inode);
+			pressure_refresh_inode_xattr(file->f_path.dentry, inode);
+		}
 
 		if (prot & PROT_EXEC) {
 			int irc = pressure_verify_file_integrity(file);

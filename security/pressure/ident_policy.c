@@ -1353,31 +1353,31 @@ bool pressure_eval_policy_rule(const char *subj, const char *obj,
 bool pressure_posix_fd_allowed(const struct cred *cred)
 {
 	const struct pressure_cred_blob *cb = pressure_cred(cred);
+	u8 prov;
+	char dev_lbl[32] = "";
 	bool matched = false;
 
 	if (!cb)
 		return false;
 	if (cb->posix_fd_granted)
 		return true;
-	if (pressure_effective_prov(current, cred) == PRESSURE_PROV_REMOTE)
+	prov = pressure_effective_prov(current, cred);
+	if (prov == PRESSURE_PROV_REMOTE)
 		return false;
 
+	pressure_get_verified_session_dev(current, cred, dev_lbl,
+					  sizeof(dev_lbl));
+
 	/* Policy-granted PEV_POSIX_FD for local interpreters & developer sessions */
-	if (pressure_eval_policy_rule(cb->label, "*", "*", PEV_POSIX_FD,
-				      PRESSURE_PROV_AUTH_LOCAL, &matched) &&
+	if (pressure_eval_policy_rule(cb->label, "obj:posix_fd_abi", dev_lbl,
+				      PEV_POSIX_FD, prov, &matched) &&
 	    matched)
 		return true;
 
 #ifdef CONFIG_SECURITY_PRESSURE_DESKTOP
-	if (cb->account_type == PRESSURE_ACCT_HUMAN) {
-		char device[32];
-
-		if (pressure_get_verified_session_dev(current, cred, device,
-						      sizeof(device)))
-			return pressure_eval_exact_local_rule(
-				cb->label, "obj:posix_fd_abi", device,
-				PEV_LOGIN);
-	}
+	if (cb->account_type == PRESSURE_ACCT_HUMAN && dev_lbl[0])
+		return pressure_eval_exact_local_rule(
+			cb->label, "obj:posix_fd_abi", dev_lbl, PEV_LOGIN);
 #endif
 	return false;
 }
@@ -1732,9 +1732,12 @@ void pressure_refresh_inode_xattr(struct dentry *dentry, struct inode *inode)
 		return;
 	}
 
-	if (!dentry || !(inode->i_opflags & IOP_XATTR) ||
-	    !(inode->i_sb->s_flags & SB_ACTIVE))
+	if (!dentry || !(inode->i_sb->s_flags & SB_ACTIVE))
 		return;
+	if (!(inode->i_opflags & IOP_XATTR)) {
+		ib->initialized = true;
+		return;
+	}
 
 	sz = __vfs_getxattr(dentry, inode, XATTR_NAME_PRESSURE, &xdisk,
 			    sizeof(xdisk));

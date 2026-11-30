@@ -89,6 +89,7 @@ struct pressure_task_blob {
 
 struct pressure_inode_blob {
 	bool initialized;
+	bool parent_inherited;
 	bool is_device;
 	bool hash_verified;
 	u32 flags;              /* PRESSURE_FILE_* | PRESSURE_INODE_* */

@@ -37,8 +37,14 @@ static int run_curl(const char *url, const char *mapping)
 			_exit(1);
 		close(input);
 		close(output[1]);
-		if (setenv("LD_PRELOAD", "/usr/lib/libpressureshim.so", 1) < 0)
-			_exit(1);
+		{
+			const char *shim =
+				access("/usr/lib/libpressureshim.so", R_OK) == 0 ?
+				"/usr/lib/libpressureshim.so" :
+				"/lib/x86_64-linux-gnu/libpressureshim.so";
+			if (setenv("LD_PRELOAD", shim, 1) < 0)
+				_exit(1);
+		}
 		execl("/usr/libexec/pressure-curl", "curl", "-q", "--ipv4",
 		      "--silent", "--show-error", "--globoff", "--noproxy", "*",
 		      "--proto", "=https", "--connect-timeout", "10",

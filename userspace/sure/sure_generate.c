@@ -698,12 +698,17 @@ static enum runtime_lang detect_lang_by_ext_or_shebang(const char *path,
 
 static bool buf_has(const uint8_t *buf, size_t sz, const char *needle)
 {
+	if (!buf || !sz || !needle)
+		return false;
 	return memmem(buf, sz, needle, strlen(needle)) != NULL;
 }
 
 static bool buf_has_backtick_exec(const uint8_t *buf, size_t sz)
 {
 	bool in_sq = false, in_dq = false, in_bt = false;
+
+	if (!buf || !sz)
+		return false;
 
 	for (size_t i = 0; i < sz; i++) {
 		unsigned char c = buf[i];
@@ -899,7 +904,7 @@ static void scan_single_file(struct runtime_scan *rs, const char *path)
 	size_t sz = (size_t)st.st_size;
 	const uint8_t *buf = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
 	close(fd);
-	if (buf == MAP_FAILED)
+	if (buf == MAP_FAILED || !buf)
 		return;
 
 	enum runtime_lang lang = detect_lang_by_ext_or_shebang(path, buf, sz);

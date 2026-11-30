@@ -9,7 +9,7 @@ SHARED_DIR="${KDIR}/dev/shared"
 
 mkdir -p "${BUILD_DIR}" "${SHARED_DIR}"
 rm -rf "${STAGE_DIR}"
-mkdir -p "${STAGE_DIR}"/{bin,sbin,usr/bin,usr/sbin,etc/pam.d,etc/pressure,proc,sys,dev,tmp,run,root,home,var/lib,mnt/host,lib,lib64,lib/x86_64-linux-gnu/security}
+mkdir -p "${STAGE_DIR}"/{bin,sbin,usr/bin,usr/sbin,usr/lib,etc/pam.d,etc/pressure,proc,sys,dev,tmp,run,root,home,var/lib,mnt/host,lib,lib64,lib/x86_64-linux-gnu/security}
 chmod 1777 "${STAGE_DIR}/tmp"
 
 # 1. Install static busybox and populate applet symlinks
@@ -45,7 +45,7 @@ for stool in /usr/sbin/capsh /usr/sbin/getcap /usr/sbin/setcap /usr/sbin/getpcap
 done
 
 # Copy Pressure userspace binaries & PAM module if built in dev/shared
-for pbin in pressure-authd pressure-authctl press sure sfw pressure_e2e_test; do
+for pbin in pressure-authd pressure-authctl press sure sfw sfw-dhcp sfw-resolve sfw-curl sfw-connect pressure_e2e_test; do
     if [[ -x "${SHARED_DIR}/${pbin}" ]]; then
         copy_bin_with_libs "${SHARED_DIR}/${pbin}" "/usr/sbin"
     fi
@@ -55,6 +55,7 @@ if [[ -f "${SHARED_DIR}/pam_pressure.so" ]]; then
 fi
 if [[ -f "${SHARED_DIR}/libpressureshim.so" ]]; then
     copy_bin_with_libs "${SHARED_DIR}/libpressureshim.so" "/lib/x86_64-linux-gnu"
+    ln -sf /lib/x86_64-linux-gnu/libpressureshim.so "${STAGE_DIR}/usr/lib/libpressureshim.so"
 fi
 if [[ -d "${SHARED_DIR}/policies" ]]; then
     mkdir -p "${STAGE_DIR}/usr/share/pressure/policies"

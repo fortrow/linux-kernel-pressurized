@@ -384,10 +384,21 @@ bool pressure_vfs_allow_fixed_dup2(unsigned int newfd)
 {
 	if (newfd <= 2)
 		return true;
-	if (newfd <= PRESSURE_SHELL_DUP_MAX &&
-	    pressure_effective_prov(current, current_cred()) !=
-	    PRESSURE_PROV_REMOTE)
-		return true;
+	if (newfd <= PRESSURE_SHELL_DUP_MAX) {
+		const struct cred *cred = current_cred();
+		const struct pressure_cred_blob *cb = pressure_cred(cred);
+		u8 prov = pressure_effective_prov(current, cred);
+		bool matched = false;
+
+		if (prov != PRESSURE_PROV_REMOTE)
+			return true;
+		if (cb && cb->label[0] &&
+		    pressure_eval_policy_rule(cb->label, "obj:posix_fd_abi",
+					      "*", PEV_POSIX_FD, prov,
+					      &matched) &&
+		    matched)
+			return true;
+	}
 	return false;
 }
 

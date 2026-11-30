@@ -37,14 +37,7 @@ static bool caller_has_verified_console_seat(const struct cred *cred)
 
 static bool caller_can_enter_confinement(void)
 {
-	const struct cred *cred = current_cred();
-	const struct pressure_cred_blob *cb = pressure_cred(cred);
-
-	if (pressure_effective_prov(current, cred) == PRESSURE_PROV_REMOTE)
-		return false;
-	if (cb && cb->confined && cb->account_type != PRESSURE_ACCT_AUTHD)
-		return false;
-	return capable(CAP_MAC_ADMIN) || capable(CAP_SYS_ADMIN);
+	return pressure_caller_is_local_admin();
 }
 
 bool pressure_caller_is_local_admin(void)
@@ -918,8 +911,7 @@ static ssize_t stage_write(struct file *file, const char __user *buf,
 	s = strim(kbuf);
 
 	if (!strcmp(s, "boot_sealed") || !strcmp(s, "BOOT_SEALED")) {
-		if (READ_ONCE(pressure_stage) != PRESSURE_STAGE_POSTLOGIN)
-			WRITE_ONCE(pressure_stage, PRESSURE_STAGE_BOOT_SEALED);
+		WRITE_ONCE(pressure_stage, PRESSURE_STAGE_BOOT_SEALED);
 		pressure_bump_policy_gen_if_not_txn();
 		pr_info("pressure: boot stage sealed (BOOT_SEALED) by pid=%d (%s)\n",
 			task_tgid_nr(current), current->comm);

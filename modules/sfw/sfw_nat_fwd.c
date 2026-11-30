@@ -328,10 +328,16 @@ static bool dev_matches(const char *rule_dev, const struct net_device *dev)
 	return false;
 }
 
-static bool extract_tuple(struct sk_buff *skb, struct sfw_tuple *t)
+static bool extract_tuple(struct sk_buff *skb, struct sfw_tuple *t,
+			  __be16 *frag_id_out, bool *is_frag_out,
+			  bool *has_l4_out)
 {
 	const struct iphdr *iph;
 	unsigned int ihl;
+
+	*frag_id_out = 0;
+	*is_frag_out = false;
+	*has_l4_out = true;
 
 	if (!pskb_may_pull(skb, sizeof(struct iphdr)))
 		return false;
@@ -346,10 +352,16 @@ static bool extract_tuple(struct sk_buff *skb, struct sfw_tuple *t)
 	t->proto = iph->protocol;
 	t->sport = 0;
 	t->dport = 0;
+	if (iph->frag_off & htons(IP_MF | IP_OFFSET)) {
+		*is_frag_out = true;
+		*frag_id_out = iph->id;
+	}
 
 	/* Non-initial IPv4 fragments carry payload at iph + ihl, not L4 headers */
-	if (iph->frag_off & htons(IP_OFFSET))
+	if (iph->frag_off & htons(IP_OFFSET)) {
+		*has_l4_out = false;
 		return true;
+	}
 
 	if (iph->protocol == IPPROTO_TCP) {
 		const struct tcphdr *th;
@@ -377,7 +389,9 @@ static bool extract_tuple(struct sk_buff *skb, struct sfw_tuple *t)
 }
 
 static bool extract_tuple6(struct sk_buff *skb, struct sfw_tuple6 *t,
-			   unsigned int *l4_off_out, bool *is_ndp_bypass)
+			   unsigned int *l4_off_out, bool *is_ndp_bypass,
+			   __be32 *frag_id_out, bool *is_frag_out,
+			   bool *has_l4_out)
 {
 	const struct ipv6hdr *ip6h;
 	unsigned int off = sizeof(struct ipv6hdr);
@@ -385,6 +399,9 @@ static bool extract_tuple6(struct sk_buff *skb, struct sfw_tuple6 *t,
 	int ext_steps = 0;
 
 	*is_ndp_bypass = false;
+	*frag_id_out = 0;
+	*is_frag_out = false;
+	*has_l4_out = true;
 	if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
 		return false;
 
@@ -405,7 +422,12 @@ static bool extract_tuple6(struct sk_buff *skb, struct sfw_tuple6 *t,
 			fh = (const struct frag_hdr *)((const u8 *)ipv6_hdr(skb) + off);
 			nexthdr = fh->nexthdr;
 			off += sizeof(struct frag_hdr);
+			if (fh->frag_off & htons(IP6_OFFSET | IP6_MF)) {
+				*is_frag_out = true;
+				*frag_id_out = fh->identification;
+			}
 			if (fh->frag_off & htons(IP6_OFFSET)) {
+				*has_l4_out = false;
 				t->proto = nexthdr;
 				t->sport = 0;
 				t->dport = 0;
@@ -478,7 +500,7 @@ static bool extract_tuple6(struct sk_buff *skb, struct sfw_tuple6 *t,
 	return true;
 }
 
-static int rewrite_ipv4_l4(struct sk_buff *skb, bool change_dst,
+static int rewrite_ipv4_l4(struct sk_buff *skb, bool has_l4, bool change_dst,
 			   __be32 new_ip, __be16 new_port)
 {
 	struct iphdr *iph;
@@ -488,9 +510,9 @@ static int rewrite_ipv4_l4(struct sk_buff *skb, bool change_dst,
 	iph = ip_hdr(skb);
 	ihl = iph->ihl * 4;
 	need_len = ihl;
-	if (iph->protocol == IPPROTO_TCP)
+	if (has_l4 && iph->protocol == IPPROTO_TCP)
 		need_len += sizeof(struct tcphdr);
-	else if (iph->protocol == IPPROTO_UDP)
+	else if (has_l4 && iph->protocol == IPPROTO_UDP)
 		need_len += sizeof(struct udphdr);
 
 	if (skb_ensure_writable(skb, need_len))
@@ -505,6 +527,11 @@ static int rewrite_ipv4_l4(struct sk_buff *skb, bool change_dst,
 			iph->daddr = new_ip;
 		else
 			iph->saddr = new_ip;
+	}
+
+	if (!has_l4) {
+		atomic64_inc(&nat_translations);
+		return 0;
 	}
 
 	if (iph->protocol == IPPROTO_TCP) {
@@ -550,19 +577,19 @@ static int rewrite_ipv4_l4(struct sk_buff *skb, bool change_dst,
 }
 
 static int rewrite_ipv6_l4(struct sk_buff *skb, unsigned int l4_off,
-			   u8 l4_proto, bool change_dst,
+			   u8 l4_proto, bool has_l4, bool change_dst,
 			   const struct in6_addr *new_ip6, __be16 new_port)
 {
 	struct ipv6hdr *ip6h;
-	unsigned int need_len = l4_off;
+	unsigned int need_len = has_l4 ? l4_off : sizeof(struct ipv6hdr);
 	struct in6_addr old_ip6;
 	bool ip_changed;
 
-	if (l4_proto == IPPROTO_TCP)
+	if (has_l4 && l4_proto == IPPROTO_TCP)
 		need_len += sizeof(struct tcphdr);
-	else if (l4_proto == IPPROTO_UDP)
+	else if (has_l4 && l4_proto == IPPROTO_UDP)
 		need_len += sizeof(struct udphdr);
-	else if (l4_proto == IPPROTO_ICMPV6)
+	else if (has_l4 && l4_proto == IPPROTO_ICMPV6)
 		need_len += sizeof(struct icmp6hdr);
 
 	if (skb_ensure_writable(skb, need_len))
@@ -577,6 +604,11 @@ static int rewrite_ipv6_l4(struct sk_buff *skb, unsigned int l4_off,
 			ip6h->daddr = *new_ip6;
 		else
 			ip6h->saddr = *new_ip6;
+	}
+
+	if (!has_l4) {
+		atomic64_inc(&nat_translations);
+		return 0;
 	}
 
 	if (l4_proto == IPPROTO_TCP) {
@@ -870,10 +902,176 @@ static struct sfw_ct6_entry *create_ct6_locked(const struct sfw_tuple6 *orig,
 	return ct;
 }
 
+#define SFW_FRAG_SETS		64
+#define SFW_FRAG_WAYS		4
+#define SFW_FRAG_TTL_JIFFIES	(30 * HZ)
+
+struct sfw_frag4_entry {
+	bool valid;
+	u8 proto;
+	__be16 frag_id;
+	__be32 saddr;
+	__be32 daddr;
+	__be16 sport;
+	__be16 dport;
+	u64 expires_jiffies;
+};
+
+struct sfw_frag6_entry {
+	bool valid;
+	u8 proto;
+	__be32 frag_id;
+	struct in6_addr saddr;
+	struct in6_addr daddr;
+	__be16 sport;
+	__be16 dport;
+	u64 expires_jiffies;
+};
+
+static struct sfw_frag4_entry frag4_cache[SFW_FRAG_SETS][SFW_FRAG_WAYS];
+static struct sfw_frag6_entry frag6_cache[SFW_FRAG_SETS][SFW_FRAG_WAYS];
+
+static void record_frag4_locked(const struct sfw_tuple *t, __be16 frag_id)
+{
+	u32 set = jhash_3words((__force u32)t->saddr, (__force u32)t->daddr,
+			       ((__force u16)frag_id << 8) | t->proto, 0) &
+		  (SFW_FRAG_SETS - 1);
+	u64 now = get_jiffies_64();
+	unsigned int w, victim = 0;
+	u64 oldest = U64_MAX;
+
+	for (w = 0; w < SFW_FRAG_WAYS; w++) {
+		struct sfw_frag4_entry *e = &frag4_cache[set][w];
+
+		if (e->valid && e->proto == t->proto && e->frag_id == frag_id &&
+		    e->saddr == t->saddr && e->daddr == t->daddr) {
+			victim = w;
+			break;
+		}
+		if (!e->valid || time_after64(now, e->expires_jiffies)) {
+			victim = w;
+			break;
+		}
+		if (e->expires_jiffies < oldest) {
+			oldest = e->expires_jiffies;
+			victim = w;
+		}
+	}
+
+	frag4_cache[set][victim] = (struct sfw_frag4_entry){
+		.valid = true,
+		.proto = t->proto,
+		.frag_id = frag_id,
+		.saddr = t->saddr,
+		.daddr = t->daddr,
+		.sport = t->sport,
+		.dport = t->dport,
+		.expires_jiffies = now + SFW_FRAG_TTL_JIFFIES,
+	};
+}
+
+static bool resolve_frag4_locked(struct sfw_tuple *t, __be16 frag_id)
+{
+	u32 set = jhash_3words((__force u32)t->saddr, (__force u32)t->daddr,
+			       ((__force u16)frag_id << 8) | t->proto, 0) &
+		  (SFW_FRAG_SETS - 1);
+	u64 now = get_jiffies_64();
+	unsigned int w;
+
+	for (w = 0; w < SFW_FRAG_WAYS; w++) {
+		struct sfw_frag4_entry *e = &frag4_cache[set][w];
+
+		if (!e->valid)
+			continue;
+		if (time_after64(now, e->expires_jiffies)) {
+			e->valid = false;
+			continue;
+		}
+		if (e->proto == t->proto && e->frag_id == frag_id &&
+		    e->saddr == t->saddr && e->daddr == t->daddr) {
+			t->sport = e->sport;
+			t->dport = e->dport;
+			return true;
+		}
+	}
+	return false;
+}
+
+static u32 hash_frag6_set(const struct sfw_tuple6 *t, __be32 frag_id)
+{
+	u32 h = jhash2(t->saddr.s6_addr32, 4, (__force u32)frag_id ^ t->proto);
+
+	return jhash2(t->daddr.s6_addr32, 4, h) & (SFW_FRAG_SETS - 1);
+}
+
+static void record_frag6_locked(const struct sfw_tuple6 *t, __be32 frag_id)
+{
+	u32 set = hash_frag6_set(t, frag_id);
+	u64 now = get_jiffies_64();
+	unsigned int w, victim = 0;
+	u64 oldest = U64_MAX;
+
+	for (w = 0; w < SFW_FRAG_WAYS; w++) {
+		struct sfw_frag6_entry *e = &frag6_cache[set][w];
+
+		if (e->valid && e->proto == t->proto && e->frag_id == frag_id &&
+		    ipv6_addr_equal(&e->saddr, &t->saddr) &&
+		    ipv6_addr_equal(&e->daddr, &t->daddr)) {
+			victim = w;
+			break;
+		}
+		if (!e->valid || time_after64(now, e->expires_jiffies)) {
+			victim = w;
+			break;
+		}
+		if (e->expires_jiffies < oldest) {
+			oldest = e->expires_jiffies;
+			victim = w;
+		}
+	}
+
+	frag6_cache[set][victim] = (struct sfw_frag6_entry){
+		.valid = true,
+		.proto = t->proto,
+		.frag_id = frag_id,
+		.saddr = t->saddr,
+		.daddr = t->daddr,
+		.sport = t->sport,
+		.dport = t->dport,
+		.expires_jiffies = now + SFW_FRAG_TTL_JIFFIES,
+	};
+}
+
+static bool resolve_frag6_locked(struct sfw_tuple6 *t, __be32 frag_id)
+{
+	u32 set = hash_frag6_set(t, frag_id);
+	u64 now = get_jiffies_64();
+	unsigned int w;
+
+	for (w = 0; w < SFW_FRAG_WAYS; w++) {
+		struct sfw_frag6_entry *e = &frag6_cache[set][w];
+
+		if (!e->valid)
+			continue;
+		if (time_after64(now, e->expires_jiffies)) {
+			e->valid = false;
+			continue;
+		}
+		if (e->proto == t->proto && e->frag_id == frag_id &&
+		    ipv6_addr_equal(&e->saddr, &t->saddr) &&
+		    ipv6_addr_equal(&e->daddr, &t->daddr)) {
+			t->sport = e->sport;
+			t->dport = e->dport;
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool eval_chain_locked(u8 chain, const struct sfw_tuple *t,
 			      const struct net_device *in_dev,
 			      const struct net_device *out_dev,
-			      bool is_established)
+			      bool is_established, bool unresolved_frag)
 {
 	unsigned int i;
 	u16 dport = ntohs(t->dport);
@@ -900,9 +1098,14 @@ static bool eval_chain_locked(u8 chain, const struct sfw_tuple *t,
 		if (!r->dst_any &&
 		    (t->daddr & r->dst_mask) != (r->dst_net & r->dst_mask))
 			continue;
-		if (r->dport_max != 0 &&
-		    (dport < r->dport_min || dport > r->dport_max))
-			continue;
+		if (r->dport_max != 0) {
+			if (unresolved_frag) {
+				if (r->action != 0)
+					continue;
+			} else if (dport < r->dport_min || dport > r->dport_max) {
+				continue;
+			}
+		}
 
 		r->hit_pkts++;
 		return r->action != 0;
@@ -915,7 +1118,7 @@ static bool eval_chain_locked(u8 chain, const struct sfw_tuple *t,
 static bool eval_chain6_locked(u8 chain, const struct sfw_tuple6 *t,
 			       const struct net_device *in_dev,
 			       const struct net_device *out_dev,
-			       bool is_established)
+			       bool is_established, bool unresolved_frag)
 {
 	unsigned int i;
 	u16 dport = ntohs(t->dport);
@@ -943,9 +1146,14 @@ static bool eval_chain6_locked(u8 chain, const struct sfw_tuple6 *t,
 		if (!v6_prefix_match(&t->daddr, &r->dst6_net, r->dst6_plen,
 				     r->dst_any))
 			continue;
-		if (r->dport_max != 0 &&
-		    (dport < r->dport_min || dport > r->dport_max))
-			continue;
+		if (r->dport_max != 0) {
+			if (unresolved_frag) {
+				if (r->action != 0)
+					continue;
+			} else if (dport < r->dport_min || dport > r->dport_max) {
+				continue;
+			}
+		}
 
 		r->hit_pkts++;
 		return r->action != 0;
@@ -975,6 +1183,10 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 	struct sfw_tuple tup;
 	struct sfw_ct_entry *ct;
 	unsigned long flags;
+	__be16 frag_id = 0;
+	bool is_frag = false;
+	bool has_l4 = true;
+	bool unresolved_frag = false;
 	bool is_reply = false;
 	bool is_est = false;
 	bool do_rewrite = false;
@@ -995,13 +1207,20 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 		return -EPERM;
 	}
 
-	if (!extract_tuple(skb, &tup)) {
+	if (!extract_tuple(skb, &tup, &frag_id, &is_frag, &has_l4)) {
 		atomic64_inc(&pkt_dropped[chain]);
 		return -EPERM;
 	}
 
 	spin_lock_irqsave(&sfw_pkt_lock, flags);
-	ct = lookup_ct_locked(&tup, &is_reply);
+	if (is_frag) {
+		if (has_l4)
+			record_frag4_locked(&tup, frag_id);
+		else if (!resolve_frag4_locked(&tup, frag_id))
+			unresolved_frag = true;
+	}
+
+	ct = unresolved_frag ? NULL : lookup_ct_locked(&tup, &is_reply);
 	if (ct) {
 		if (is_reply)
 			ct->seen_reply = true;
@@ -1025,7 +1244,7 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 			rw_dst = true;
 			rw_ip = ct->reply.saddr;
 			rw_port = ct->reply.sport;
-		} else if (!ct) {
+		} else if (!ct && !unresolved_frag) {
 			/* Check live DNAT / Port-Forward rules */
 			unsigned int i;
 			u16 dport = ntohs(tup.dport);
@@ -1070,7 +1289,7 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 
 	/* Evaluate chain filter rules using current skb header fields (post-PREROUTING DNAT!) */
 	if (do_rewrite && chain == SFW_CHAIN_PREROUTING) {
-		if (rewrite_ipv4_l4(skb, rw_dst, rw_ip, rw_port) < 0) {
+		if (rewrite_ipv4_l4(skb, has_l4, rw_dst, rw_ip, rw_port) < 0) {
 			spin_unlock_irqrestore(&sfw_pkt_lock, flags);
 			atomic64_inc(&pkt_dropped[chain]);
 			return -ENOMEM;
@@ -1081,7 +1300,8 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 		do_rewrite = false;
 	}
 
-	verdict = eval_chain_locked((u8)chain, &tup, in_dev, out_dev, is_est);
+	verdict = eval_chain_locked((u8)chain, &tup, in_dev, out_dev, is_est,
+				    unresolved_frag);
 	if (!verdict) {
 		spin_unlock_irqrestore(&sfw_pkt_lock, flags);
 		atomic64_inc(&pkt_dropped[chain]);
@@ -1089,10 +1309,11 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 	}
 
 	/* Track permitted forwarding and local traffic for stateful replies. */
-	if (!ct && (chain == SFW_CHAIN_FORWARD || chain == SFW_CHAIN_OUTPUT ||
-		    (chain == SFW_CHAIN_INPUT &&
-		     incoming_tcp_syn(skb, skb_network_offset(skb) + ip_hdrlen(skb),
-				      tup.proto)))) {
+	if (!ct && !unresolved_frag &&
+	    (chain == SFW_CHAIN_FORWARD || chain == SFW_CHAIN_OUTPUT ||
+	     (chain == SFW_CHAIN_INPUT && has_l4 &&
+	      incoming_tcp_syn(skb, skb_network_offset(skb) + ip_hdrlen(skb),
+			       tup.proto)))) {
 		struct sfw_tuple rep = {
 			.saddr = tup.daddr,
 			.daddr = tup.saddr,
@@ -1107,7 +1328,7 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 		}
 	}
 
-	if (chain == SFW_CHAIN_OUTPUT && !is_reply) {
+	if (chain == SFW_CHAIN_OUTPUT && !is_reply && !unresolved_frag) {
 		/* Check local OUTPUT DNAT rules */
 		unsigned int i;
 		u16 dport = ntohs(tup.dport);
@@ -1161,7 +1382,8 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 			rw_dst = false;
 			rw_ip = ct->reply.daddr;
 			rw_port = ct->reply.dport;
-		} else if (!is_reply && (!ct || ct->nat_type == SFW_NAT_NONE)) {
+		} else if (!is_reply && !unresolved_frag &&
+			   (!ct || ct->nat_type == SFW_NAT_NONE)) {
 			/* Check live SNAT / MASQUERADE rules */
 			unsigned int i;
 			for (i = 0; i < nat_rule_cnt; i++) {
@@ -1217,7 +1439,7 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 	spin_unlock_irqrestore(&sfw_pkt_lock, flags);
 
 	if (do_rewrite) {
-		if (rewrite_ipv4_l4(skb, rw_dst, rw_ip, rw_port) < 0) {
+		if (rewrite_ipv4_l4(skb, has_l4, rw_dst, rw_ip, rw_port) < 0) {
 			atomic64_inc(&pkt_dropped[chain]);
 			return -ENOMEM;
 		}
@@ -1240,6 +1462,10 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 	struct sfw_ct6_entry *ct;
 	unsigned int l4_off = sizeof(struct ipv6hdr);
 	unsigned long flags;
+	__be32 frag_id = 0;
+	bool is_frag = false;
+	bool has_l4 = true;
+	bool unresolved_frag = false;
 	bool ndp_bypass = false;
 	bool is_reply = false;
 	bool is_est = false;
@@ -1260,7 +1486,8 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 		return -EPERM;
 	}
 
-	if (!extract_tuple6(skb, &tup, &l4_off, &ndp_bypass)) {
+	if (!extract_tuple6(skb, &tup, &l4_off, &ndp_bypass,
+			    &frag_id, &is_frag, &has_l4)) {
 		atomic64_inc(&pkt_dropped[chain]);
 		return -EPERM;
 	}
@@ -1271,7 +1498,14 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 	}
 
 	spin_lock_irqsave(&sfw_pkt_lock, flags);
-	ct = lookup_ct6_locked(&tup, &is_reply);
+	if (is_frag) {
+		if (has_l4)
+			record_frag6_locked(&tup, frag_id);
+		else if (!resolve_frag6_locked(&tup, frag_id))
+			unresolved_frag = true;
+	}
+
+	ct = unresolved_frag ? NULL : lookup_ct6_locked(&tup, &is_reply);
 	if (ct) {
 		if (is_reply)
 			ct->seen_reply = true;
@@ -1293,7 +1527,7 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 			rw_dst = true;
 			rw_ip6 = ct->reply.saddr;
 			rw_port = ct->reply.sport;
-		} else if (!ct) {
+		} else if (!ct && !unresolved_frag) {
 			unsigned int i;
 			u16 dport = ntohs(tup.dport);
 			for (i = 0; i < nat_rule_cnt; i++) {
@@ -1336,8 +1570,8 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 	}
 
 	if (do_rewrite && chain == SFW_CHAIN_PREROUTING) {
-		if (rewrite_ipv6_l4(skb, l4_off, tup.proto, rw_dst, &rw_ip6,
-				    rw_port) < 0) {
+		if (rewrite_ipv6_l4(skb, l4_off, tup.proto, has_l4, rw_dst,
+				    &rw_ip6, rw_port) < 0) {
 			spin_unlock_irqrestore(&sfw_pkt_lock, flags);
 			atomic64_inc(&pkt_dropped[chain]);
 			return -ENOMEM;
@@ -1348,17 +1582,19 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 		do_rewrite = false;
 	}
 
-	verdict = eval_chain6_locked((u8)chain, &tup, in_dev, out_dev, is_est);
+	verdict = eval_chain6_locked((u8)chain, &tup, in_dev, out_dev, is_est,
+				     unresolved_frag);
 	if (!verdict) {
 		spin_unlock_irqrestore(&sfw_pkt_lock, flags);
 		atomic64_inc(&pkt_dropped[chain]);
 		return -EPERM;
 	}
 
-	if (!ct && (chain == SFW_CHAIN_FORWARD || chain == SFW_CHAIN_OUTPUT ||
-		    (chain == SFW_CHAIN_INPUT &&
-		     incoming_tcp_syn(skb, skb_network_offset(skb) + l4_off,
-				      tup.proto)))) {
+	if (!ct && !unresolved_frag &&
+	    (chain == SFW_CHAIN_FORWARD || chain == SFW_CHAIN_OUTPUT ||
+	     (chain == SFW_CHAIN_INPUT && has_l4 &&
+	      incoming_tcp_syn(skb, skb_network_offset(skb) + l4_off,
+			       tup.proto)))) {
 		struct sfw_tuple6 rep = {
 			.saddr = tup.daddr,
 			.daddr = tup.saddr,
@@ -1373,7 +1609,7 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 		}
 	}
 
-	if (chain == SFW_CHAIN_OUTPUT && !is_reply) {
+	if (chain == SFW_CHAIN_OUTPUT && !is_reply && !unresolved_frag) {
 		unsigned int i;
 		u16 dport = ntohs(tup.dport);
 		for (i = 0; i < nat_rule_cnt; i++) {
@@ -1423,7 +1659,8 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 			rw_dst = false;
 			rw_ip6 = ct->reply.daddr;
 			rw_port = ct->reply.dport;
-		} else if (!is_reply && (!ct || ct->nat_type == SFW_NAT_NONE)) {
+		} else if (!is_reply && !unresolved_frag &&
+			   (!ct || ct->nat_type == SFW_NAT_NONE)) {
 			unsigned int i;
 			for (i = 0; i < nat_rule_cnt; i++) {
 				struct sfw_nat_rule *nr = &nat_rules[i];
@@ -1485,8 +1722,8 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 	spin_unlock_irqrestore(&sfw_pkt_lock, flags);
 
 	if (do_rewrite) {
-		if (rewrite_ipv6_l4(skb, l4_off, tup.proto, rw_dst, &rw_ip6,
-				    rw_port) < 0) {
+		if (rewrite_ipv6_l4(skb, l4_off, tup.proto, has_l4, rw_dst,
+				    &rw_ip6, rw_port) < 0) {
 			atomic64_inc(&pkt_dropped[chain]);
 			return -ENOMEM;
 		}
