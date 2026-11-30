@@ -88,6 +88,7 @@ struct pressure_task_blob {
 };
 
 struct pressure_inode_blob {
+	spinlock_t lock;
 	bool initialized;
 	bool parent_inherited;
 	bool is_device;
@@ -98,6 +99,7 @@ struct pressure_inode_blob {
 	u64 owner_kpriv_uid;    /* Secret kernel-only owner ID */
 	u64 verified_iversion;
 	s64 verified_mtime_sec;
+	s64 verified_mtime_nsec;
 	dev_t rdev;
 	u8 dev_class;           /* PDEV_* */
 	u16 mls_min_level;
@@ -327,6 +329,9 @@ void pressure_enable_task_fd_crypto(struct task_struct *tsk);
 void pressure_record_violation(struct task_struct *tsk,
 			       enum pressure_violation_reason reason,
 			       u32 extra_val, const char *detail);
+void pressure_record_audit_nostrike(struct task_struct *tsk,
+				    enum pressure_violation_reason reason,
+				    u32 extra_val, const char *detail);
 void pressure_record_object_denial(u32 events, const char *object,
 				   const char *subject, const char *device);
 void pressure_record_unix_denial(u16 type, u32 operation, const char *endpoint,

@@ -19,6 +19,7 @@ netdev $WAN_IF label dev:net_wan class net_ext origin remote optional;
 netdev $LAN_IF label dev:net_lan class net_ext origin local optional;
 
 # 1b. Base interpreter & managed-runtime hardening (PHP/PHP-FPM, Java/Log4Shell, Python, Node, sh/bash, etc.)
+policy flush;
 include "interpreters.pr";
 
 # 1c. Automatic post-boot execve domain transitions for headless system daemons (no human login required)
@@ -102,5 +103,6 @@ sfw_chain allow input proto tcp in $WAN_IF out * src * dst * dports 22 state new
 sfw_chain allow input proto tcp in $WAN_IF out * src * dst * dports 80 state new;
 sfw_chain allow input proto tcp in $WAN_IF out * src * dst * dports 443 state new;
 sfw_chain allow input proto icmp in * out * src * dst *;
+sfw_chain allow input proto icmpv6 in * out * src * dst *;
 
 set enforce on;

@@ -30,6 +30,7 @@
 #define MAX_VARS	256
 #define MAX_STMTS	16384
 #define MAX_STMT_TOKS	64
+#define MAX_TOK_LEN	256
 #define MAX_INC_DEPTH	8
 
 enum pr_op_kind {
@@ -57,7 +58,7 @@ enum pr_op_kind {
 
 struct pr_var {
 	char name[64];  /* includes leading '$' */
-	char value[128];
+	char value[MAX_TOK_LEN];
 };
 
 struct pr_compiled_op {
@@ -502,11 +503,32 @@ static bool valid_file_target_path(const char *s)
 	return true;
 }
 
+static bool valid_krule_tok(const char *s)
+{
+	if (!s || !s[0])
+		return false;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		if (*p <= 0x20 || *p >= 0x7f)
+			return false;
+	}
+	return true;
+}
+
+static bool valid_wildcard_tok(const char *s)
+{
+	const char *star;
+
+	if (!valid_krule_tok(s))
+		return false;
+	star = strchr(s, '*');
+	return !star || star[1] == '\0';
+}
+
 static int parse_file_recursive(struct pr_ctx *ctx, const char *filepath,
 				int depth);
 
 static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
-			int ntok, char toks[][128], int depth_left)
+			int ntok, char toks[][MAX_TOK_LEN], int depth_left)
 {
 	if (ntok == 0)
 		return 0;
@@ -528,13 +550,13 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 	/* Expand $VARIABLES in all tokens before semantic compilation */
 	for (int i = 0; i < ntok; i++) {
 		if (strchr(toks[i], '$') != NULL) {
-			char expanded[128];
+			char expanded[MAX_TOK_LEN];
 			if (!expand_vars(ctx, toks[i], expanded, sizeof(expanded))) {
-				fprintf(stderr, "%s:%d: undefined variable in '%s'\n",
+				fprintf(stderr, "%s:%d: undefined or overlong variable in '%s'\n",
 					file, line, toks[i]);
 				return -1;
 			}
-			snprintf(toks[i], 128, "%s", expanded);
+			snprintf(toks[i], MAX_TOK_LEN, "%s", expanded);
 		}
 	}
 
@@ -702,8 +724,9 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				return -1;
 			}
 		}
-		if (!op->label[0] || dcls < 0) {
-			fprintf(stderr, "%s:%d: %s requires 'label' and 'class'\n",
+		if (!op->label[0] || !valid_krule_tok(op->label) ||
+		    strchr(op->label, '*') != NULL || dcls < 0) {
+			fprintf(stderr, "%s:%d: %s requires exact valid 'label' and 'class'\n",
 				file, line, toks[0]);
 			return -1;
 		}
@@ -834,8 +857,9 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				return -1;
 			}
 		}
-		if (!op->label[0]) {
-			fprintf(stderr, "%s:%d: file statement missing 'label'\n",
+		if (!op->label[0] || !valid_krule_tok(op->label) ||
+		    strchr(op->label, '*') != NULL) {
+			fprintf(stderr, "%s:%d: file statement requires an exact valid 'label'\n",
 				file, line);
 			return -1;
 		}
@@ -873,12 +897,10 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				const char *ts = toks[++i];
 				if (strcmp(ts, "daemon") == 0)
 					acct_t = PRESSURE_ACCT_DAEMON;
-				else if (strcmp(ts, "system") == 0)
-					acct_t = PRESSURE_ACCT_SYSTEM;
 				else if (strcmp(ts, "human") == 0)
 					acct_t = PRESSURE_ACCT_HUMAN;
 				else {
-					fprintf(stderr, "%s:%d: invalid transition type '%s' (expected daemon|system|human)\n",
+					fprintf(stderr, "%s:%d: invalid transition type '%s' (expected daemon|human)\n",
 						file, line, ts);
 					return -1;
 				}
@@ -912,12 +934,15 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				return -1;
 			}
 		}
-		if (!exe_s[0] || strncmp(exe_s, "obj:", 4) != 0 || strchr(exe_s, '*') ||
-		    !to_s[0] || strncmp(to_s, "subj:", 5) != 0 || strchr(to_s, '*') ||
+		if (!valid_wildcard_tok(from_s) ||
+		    !exe_s[0] || !valid_krule_tok(exe_s) ||
+		    strncmp(exe_s, "obj:", 4) != 0 || strchr(exe_s, '*') ||
+		    !to_s[0] || !valid_krule_tok(to_s) ||
+		    strncmp(to_s, "subj:", 5) != 0 || strchr(to_s, '*') ||
 		    strcmp(to_s, "subj:boot") == 0 || strcmp(to_s, "subj:kernel") == 0 ||
 		    strcmp(to_s, "subj:pressure_authd") == 0 ||
 		    strcmp(to_s, "subj:sfw_worker") == 0) {
-			fprintf(stderr, "%s:%d: transition requires exact 'exec obj:...' and non-reserved '-> subj:...'\n",
+			fprintf(stderr, "%s:%d: transition requires valid subject pattern, exact 'exec obj:...', and non-reserved '-> subj:...'\n",
 				file, line);
 			return -1;
 		}
@@ -997,8 +1022,9 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				return -1;
 			}
 		}
-		if (!exe_s[0] || !tgt_s[0] || ev_mask == 0) {
-			fprintf(stderr, "%s:%d: boot_allow requires 'exe', 'target', and 'events'\n",
+		if (!valid_wildcard_tok(exe_s) || !valid_wildcard_tok(tgt_s) ||
+		    ev_mask == 0) {
+			fprintf(stderr, "%s:%d: boot_allow requires valid 'exe', 'target', and 'events'\n",
 				file, line);
 			return -1;
 		}
@@ -1063,8 +1089,10 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				return -1;
 			}
 		}
-		if (ev_mask == 0 || mprov < 0) {
-			fprintf(stderr, "%s:%d: %s rule requires 'events' and 'max_prov'\n",
+		if (ev_mask == 0 || mprov < 0 ||
+		    !valid_wildcard_tok(subj) || !valid_wildcard_tok(obj) ||
+		    !valid_wildcard_tok(dev)) {
+			fprintf(stderr, "%s:%d: %s rule requires valid tokens (trailing '*' wildcards only), 'events', and 'max_prov'\n",
 				file, line, act);
 			return -1;
 		}
@@ -1174,8 +1202,9 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				return -1;
 			}
 		}
-		if (mprov < 0) {
-			fprintf(stderr, "%s:%d: sfw_socket requires 'max_prov'\n",
+		if (mprov < 0 || !valid_wildcard_tok(subj_s) ||
+		    !valid_wildcard_tok(dev_s)) {
+			fprintf(stderr, "%s:%d: sfw_socket requires valid subject/dev tokens and 'max_prov'\n",
 				file, line);
 			return -1;
 		}
@@ -1312,8 +1341,12 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 				return -1;
 			}
 		}
-		if (op_mask == 0 || mprov < 0) {
-			fprintf(stderr, "%s:%d: unix_socket requires 'ops' and 'max_prov'\n",
+		if (op_mask == 0 || mprov < 0 ||
+		    !valid_wildcard_tok(subj) || !valid_wildcard_tok(peer) ||
+		    !valid_wildcard_tok(dev_s) ||
+		    (strcmp(ep, "-") != 0 && !valid_wildcard_tok(ep)) ||
+		    (exe[0] && !valid_krule_tok(exe))) {
+			fprintf(stderr, "%s:%d: unix_socket requires valid tokens (trailing '*' wildcards only), 'ops', and 'max_prov'\n",
 				file, line);
 			return -1;
 		}
@@ -1439,7 +1472,8 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 		}
 		int sfam = 0, dfam = 0;
 		char tmp1[96], tmp2[32];
-		if (!validate_cidr(src_s, &sfam, tmp1, sizeof(tmp1), tmp2, sizeof(tmp2)) ||
+		if (!valid_wildcard_tok(in_d) || !valid_wildcard_tok(out_d) ||
+		    !validate_cidr(src_s, &sfam, tmp1, sizeof(tmp1), tmp2, sizeof(tmp2)) ||
 		    !validate_cidr(dst_s, &dfam, tmp1, sizeof(tmp1), tmp2, sizeof(tmp2)) ||
 		    (sfam && dfam && sfam != dfam)) {
 			fprintf(stderr, "%s:%d: invalid or mismatched src/dst CIDR (%s -> %s)\n",
@@ -1478,7 +1512,7 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 			}
 			int sfam = 0;
 			char t1[96], t2[32];
-			if (!out_d[0] || !src_s[0] ||
+			if (!out_d[0] || !valid_wildcard_tok(out_d) || !src_s[0] ||
 			    !validate_cidr(src_s, &sfam, t1, sizeof(t1), t2, sizeof(t2)) ||
 			    sfam == 0) {
 				fprintf(stderr, "%s:%d: invalid masquerade rule\n",
@@ -1510,7 +1544,7 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 			}
 			int sfam = 0, tfam = 0;
 			char t1[96], t2[32];
-			if (!out_d[0] || !src_s[0] || !to_ip[0] ||
+			if (!out_d[0] || !valid_wildcard_tok(out_d) || !src_s[0] || !to_ip[0] ||
 			    !valid_proto_name(proto) ||
 			    !validate_cidr(src_s, &sfam, t1, sizeof(t1), t2, sizeof(t2)) ||
 			    !validate_cidr(to_ip, &tfam, t1, sizeof(t1), t2, sizeof(t2)) ||
@@ -1547,7 +1581,7 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 			}
 			int dfam = 0, tfam = 0;
 			char t1[96], t2[32], new_ip[96];
-			if (!to_ep[0] || !valid_proto_name(proto) ||
+			if (!to_ep[0] || !valid_wildcard_tok(in_d) || !valid_proto_name(proto) ||
 			    !validate_cidr(dst_s, &dfam, t1, sizeof(t1), t2, sizeof(t2)) ||
 			    !parse_ip_and_port(to_ep, &tfam, new_ip, sizeof(new_ip), &new_port) ||
 			    (dfam && tfam && dfam != tfam)) {
@@ -1587,7 +1621,7 @@ static int parse_file_recursive(struct pr_ctx *ctx, const char *filepath,
 		return -1;
 	}
 
-	char toks[MAX_STMT_TOKS][128];
+	char toks[MAX_STMT_TOKS][MAX_TOK_LEN];
 	int ntok = 0;
 	int line = 1, stmt_line = 1;
 	int c;
@@ -1639,10 +1673,20 @@ static int parse_file_recursive(struct pr_ctx *ctx, const char *filepath,
 		if (c == '"') {
 			size_t ti = 0;
 			while ((c = fgetc(f)) != EOF && c != '"') {
-				if (c == '\n')
-					line++;
-				if (ti + 1 < 128)
-					toks[ntok][ti++] = (char)c;
+				if (c == '\n' || c == '\r' ||
+				    (unsigned char)c < 0x20 || c == 0x7f) {
+					fprintf(stderr, "%s:%d: newline or control character inside string literal\n",
+						filepath, stmt_line);
+					fclose(f);
+					return -1;
+				}
+				if (ti + 1 >= MAX_TOK_LEN) {
+					fprintf(stderr, "%s:%d: quoted string exceeds maximum length (%d)\n",
+						filepath, stmt_line, MAX_TOK_LEN - 1);
+					fclose(f);
+					return -1;
+				}
+				toks[ntok][ti++] = (char)c;
 			}
 			if (c != '"') {
 				fprintf(stderr, "%s:%d: unterminated string literal\n",
@@ -1655,6 +1699,13 @@ static int parse_file_recursive(struct pr_ctx *ctx, const char *filepath,
 			continue;
 		}
 
+		if ((unsigned char)c < 0x20 || c == 0x7f) {
+			fprintf(stderr, "%s:%d: invalid control character in policy file\n",
+				filepath, line);
+			fclose(f);
+			return -1;
+		}
+
 		size_t ti = 0;
 		toks[ntok][ti++] = (char)c;
 		while ((c = fgetc(f)) != EOF) {
@@ -1663,8 +1714,19 @@ static int parse_file_recursive(struct pr_ctx *ctx, const char *filepath,
 				ungetc(c, f);
 				break;
 			}
-			if (ti + 1 < 128)
-				toks[ntok][ti++] = (char)c;
+			if ((unsigned char)c < 0x20 || c == 0x7f) {
+				fprintf(stderr, "%s:%d: invalid control character in token\n",
+					filepath, line);
+				fclose(f);
+				return -1;
+			}
+			if (ti + 1 >= MAX_TOK_LEN) {
+				fprintf(stderr, "%s:%d: token exceeds maximum length (%d)\n",
+					filepath, stmt_line, MAX_TOK_LEN - 1);
+				fclose(f);
+				return -1;
+			}
+			toks[ntok][ti++] = (char)c;
 		}
 		toks[ntok][ti] = '\0';
 		ntok++;
@@ -1912,19 +1974,31 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 		}
 		case PR_OP_FILE_LABEL: {
 			struct stat st;
-			if (stat(op->target, &st) != 0) {
+			int tfd = open(op->target, O_RDONLY | O_CLOEXEC);
+
+			if (tfd < 0) {
 				if (op->optional)
 					continue;
 				fprintf(stderr, "%s:%d: file '%s' not found\n",
 					op->src_file, op->line, op->target);
-				rc = -ENOENT;
+				rc = -errno;
+				break;
+			}
+			if (fstat(tfd, &st) != 0 ||
+			    (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
+				close(tfd);
+				if (op->optional)
+					continue;
+				fprintf(stderr, "%s:%d: target '%s' is not a regular file or directory\n",
+					op->src_file, op->line, op->target);
+				rc = -EINVAL;
 				break;
 			}
 
 			struct file_xattr_bak *bk = &fbaks[fbak_cnt++];
 			snprintf(bk->path, sizeof(bk->path), "%s", op->target);
-			ssize_t xsz = getxattr(op->target, XATTR_NAME_PRESSURE,
-					       &bk->old_xd, sizeof(bk->old_xd));
+			ssize_t xsz = fgetxattr(tfd, XATTR_NAME_PRESSURE,
+						&bk->old_xd, sizeof(bk->old_xd));
 			bk->was_v2 = (xsz == (ssize_t)sizeof(struct pressure_xattr_disk_v2) &&
 				      bk->old_xd.magic == PRESSURE_XATTR_MAGIC_V2);
 			bk->had_xattr = bk->was_v2 ||
@@ -1936,7 +2010,8 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 				char sha_hex[68] = "-";
 
 				if (op->sha256_auto) {
-					if (sure_sha256_file(op->target, sha_raw, sha_hex) < 0) {
+					if (sure_sha256_fd(tfd, sha_raw, sha_hex) < 0) {
+						close(tfd);
 						fprintf(stderr, "%s:%d: cannot hash '%s'\n",
 							op->src_file, op->line, op->target);
 						rc = -EIO;
@@ -1959,17 +2034,17 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 				if (op->has_sha256)
 					memcpy(xd2.sha256, sha_raw, 32);
 				snprintf(xd2.label, sizeof(xd2.label), "%s", op->label);
-				(void)setxattr(op->target, XATTR_NAME_PRESSURE, &xd2,
-					       sizeof(xd2), 0);
+				(void)fsetxattr(tfd, XATTR_NAME_PRESSURE, &xd2,
+						sizeof(xd2), 0);
 
 				char cmd[480];
 				snprintf(cmd, sizeof(cmd),
-					 "v2 %x %u %u %u %llx %s %s %s\n",
+					 "v2 %x %u %u %u %llx %s %s /proc/self/fd/%d\n",
 					 op->u1, op->u2,
 					 (unsigned int)xd2.mls_min_level,
 					 (unsigned int)xd2.mls_max_level,
 					 (unsigned long long)xd2.mls_cats,
-					 sha_hex, op->label, op->target);
+					 sha_hex, op->label, tfd);
 				rc = write_kern_path("/sys/kernel/security/pressure/label_path", cmd);
 			} else {
 				struct pressure_xattr_disk xd = {
@@ -1979,14 +2054,15 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 					.owner_pub_uid = op->u2,
 				};
 				snprintf(xd.label, sizeof(xd.label), "%s", op->label);
-				(void)setxattr(op->target, XATTR_NAME_PRESSURE, &xd,
-					       sizeof(xd), 0);
+				(void)fsetxattr(tfd, XATTR_NAME_PRESSURE, &xd,
+						sizeof(xd), 0);
 
 				char cmd[360];
-				snprintf(cmd, sizeof(cmd), "%x %u %s %s\n",
-					 op->u1, op->u2, op->label, op->target);
+				snprintf(cmd, sizeof(cmd), "%x %u %s /proc/self/fd/%d\n",
+					 op->u1, op->u2, op->label, tfd);
 				rc = write_kern_path("/sys/kernel/security/pressure/label_path", cmd);
 			}
+			close(tfd);
 			break;
 		}
 		case PR_OP_SFW_SOCK_FLUSH:

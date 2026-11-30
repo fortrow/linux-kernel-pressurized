@@ -5,6 +5,7 @@
 define $WAN_IF = eth0;
 
 set mode targeted;
+policy flush;
 include "interpreters.pr";
 
 device /dev/tty1 label dev:console_tty1 class seat_tty origin local max_sessions 1 optional;
@@ -32,8 +33,14 @@ sfw_socket allow any uid * dst 127.0.0.0/8 ports * dev dev:net_lo max_prov auth_
 sfw_socket allow any uid * dst ::1/128 ports * dev dev:net_lo max_prov auth_local;
 sfw_socket allow connect uid * dst 0.0.0.0/0 ports 443 dev * max_prov auth_local;
 sfw_socket allow connect uid * dst ::/0 ports 443 dev * max_prov auth_local;
+sfw_socket allow send uid * dst 0.0.0.0/0 ports 443 dev * max_prov remote;
+sfw_socket allow recv uid * dst 0.0.0.0/0 ports 443 dev * max_prov remote;
+sfw_socket allow send uid * dst ::/0 ports 443 dev * max_prov remote;
+sfw_socket allow recv uid * dst ::/0 ports 443 dev * max_prov remote;
 sfw_socket allow send uid * dst 0.0.0.0/0 ports 53 dev * max_prov auth_local;
 sfw_socket allow recv uid * dst 0.0.0.0/0 ports 53 dev * max_prov auth_local;
+sfw_socket allow send uid * dst ::/0 ports 53 dev * max_prov auth_local;
+sfw_socket allow recv uid * dst ::/0 ports 53 dev * max_prov auth_local;
 
 sfw_chain flush;
 sfw_nat flush;

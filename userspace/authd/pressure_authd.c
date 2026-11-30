@@ -35,6 +35,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/sysmacros.h>
+#include <sys/xattr.h>
+#include <sys/prctl.h>
+#include <shadow.h>
 #include <stddef.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
@@ -51,6 +54,7 @@
 #define PASSWORD_PBKDF2_ITERATIONS 600000
 #define VAULT_V1 0x564c5431U
 #define VAULT_V2 0x564c5432U
+#define VAULT_V3 0x564c5433U
 
 enum password_kdf {
 	PASSWORD_NONE,
@@ -85,6 +89,14 @@ _Static_assert(offsetof(struct vault_account, pub_uid) == 4 &&
 struct vault_header {
 	uint32_t magic;
 	uint32_t count;
+	uint8_t  nonce[12];
+	uint8_t  tag[16];
+};
+
+struct vault_header_v3 {
+	uint32_t magic;
+	uint32_t count;
+	uint8_t  hkdf_salt[16];
 	uint8_t  nonce[12];
 	uint8_t  tag[16];
 };
@@ -314,8 +326,8 @@ static int secfs_write(const char *node, const char *line)
 	return rc;
 }
 
-static int label_kernel_path(uint32_t flags, uint32_t owner_uid,
-			     const char *label, const char *path)
+static int label_kernel_fd(int fd, uint32_t flags, uint32_t owner_uid,
+			   const char *label)
 {
 	char cmd[320];
 	struct pressure_xattr_disk xd = {
@@ -324,15 +336,30 @@ static int label_kernel_path(uint32_t flags, uint32_t owner_uid,
 		.owner_pub_uid = owner_uid,
 	};
 
+	if (fd < 0)
+		return -EBADF;
 	if (RAND_bytes((unsigned char *)&xd.file_pub_id, sizeof(xd.file_pub_id)) != 1)
 		return -EIO;
 	snprintf(xd.label, sizeof(xd.label), "%s", label);
-	/* Best-effort xattr write (for tmpfs/ext4) + authoritative kernel blob pin */
-	(void)syscall(188 /* __NR_setxattr on x86_64 */, path,
-		      XATTR_NAME_PRESSURE, &xd, sizeof(xd), 0);
+	/* Best-effort fd-pinned xattr write + authoritative kernel blob pin */
+	(void)fsetxattr(fd, XATTR_NAME_PRESSURE, &xd, sizeof(xd), 0);
 
-	snprintf(cmd, sizeof(cmd), "%x %u %s %s\n", flags, owner_uid, label, path);
+	snprintf(cmd, sizeof(cmd), "%x %u %s /proc/self/fd/%d\n",
+		 flags, owner_uid, label, fd);
 	return secfs_write("label_path", cmd);
+}
+
+static int label_kernel_path(uint32_t flags, uint32_t owner_uid,
+			     const char *label, const char *path)
+{
+	int fd, rc;
+
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	rc = label_kernel_fd(fd, flags, owner_uid, label);
+	close(fd);
+	return rc;
 }
 
 static bool valid_posix_username(const char *name)
@@ -370,23 +397,48 @@ static bool valid_passwd_field(const char *s)
 
 static bool valid_home_path(const char *s)
 {
-	if (!s || s[0] != '/' || !valid_passwd_field(s))
+	const char *tail = NULL;
+
+	if (!s || !valid_passwd_field(s))
 		return false;
-	if (strstr(s, "/../") || strcmp(s, "/") == 0)
+	if (strncmp(s, "/home/", 6) == 0)
+		tail = s + 6;
+	else if (strncmp(s, "/var/lib/", 9) == 0)
+		tail = s + 9;
+	else
 		return false;
+	if (!tail[0] || strlen(tail) >= 64)
+		return false;
+	if (!(isalpha((unsigned char)tail[0]) || tail[0] == '_'))
+		return false;
+	for (const char *p = tail; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+
+		if (!(isalnum(c) || c == '_' || c == '-' || c == '.'))
+			return false;
+	}
 	return true;
 }
 
-/* Pressure labels are single securityfs tokens, not POSIX fields. */
+/* Pressure labels are single securityfs subject tokens (subj:<name>). */
 static bool valid_pressure_label(const char *label)
 {
-	if (!label || !label[0])
+	size_t len;
+
+	if (!label || strncmp(label, "subj:", 5) != 0 || !label[5])
 		return false;
+	len = strlen(label);
+	if (len >= 32)
+		return false;
+	if (strcmp(label, "subj:boot") == 0 ||
+	    strcmp(label, "subj:kernel") == 0 ||
+	    strcmp(label, "subj:pressure_authd") == 0 ||
+	    strcmp(label, "subj:sfw_worker") == 0)
+		return false;
+	for (size_t i = 5; i < len; i++) {
+		unsigned char c = (unsigned char)label[i];
 
-	for (; *label; label++) {
-		unsigned char c = (unsigned char)*label;
-
-		if (c <= 0x20 || c >= 0x7f)
+		if (!(isalnum(c) || c == '_' || c == '-'))
 			return false;
 	}
 	return true;
@@ -604,11 +656,11 @@ static int derive_password_hash(const char *pass, const uint8_t *salt,
 	}
 }
 
-static int derive_aead_key(uint8_t *out32, const uint8_t *master_key, bool legacy)
+static int derive_aead_key_salted(uint8_t *out32, const uint8_t *master_key,
+				  const uint8_t *salt, size_t salt_len,
+				  const char *info)
 {
 	EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
-	const char *salt = legacy ? "pressure-vault-v1" : "pressure-vault-v2";
-	const char *info = legacy ? "chacha20-poly1305" : "aes-256-gcm";
 	size_t outlen = 32;
 	int ok = 0;
 
@@ -616,7 +668,7 @@ static int derive_aead_key(uint8_t *out32, const uint8_t *master_key, bool legac
 		return -ENOMEM;
 	if (EVP_PKEY_derive_init(pctx) > 0 &&
 	    EVP_PKEY_CTX_set_hkdf_md(pctx, EVP_sha256()) > 0 &&
-	    EVP_PKEY_CTX_set1_hkdf_salt(pctx, (const unsigned char *)salt, strlen(salt)) > 0 &&
+	    EVP_PKEY_CTX_set1_hkdf_salt(pctx, salt, (int)salt_len) > 0 &&
 	    EVP_PKEY_CTX_set1_hkdf_key(pctx, master_key, sizeof(g_master_key)) > 0 &&
 	    EVP_PKEY_CTX_add1_hkdf_info(pctx, (const unsigned char *)info, strlen(info)) > 0 &&
 	    EVP_PKEY_derive(pctx, out32, &outlen) > 0)
@@ -625,17 +677,30 @@ static int derive_aead_key(uint8_t *out32, const uint8_t *master_key, bool legac
 	return ok ? 0 : -EIO;
 }
 
+static int derive_aead_key(uint8_t *out32, const uint8_t *master_key, bool legacy)
+{
+	const char *salt = legacy ? "pressure-vault-v1" : "pressure-vault-v2";
+	const char *info = legacy ? "chacha20-poly1305" : "aes-256-gcm";
+
+	return derive_aead_key_salted(out32, master_key,
+				      (const uint8_t *)salt, strlen(salt), info);
+}
+
 static int save_vault(void)
 {
 	uint8_t aead_key[32];
 	uint8_t *ciphertext = NULL;
-	struct vault_header hdr = { .magic = VAULT_V2, .count = MAX_ACCOUNTS };
+	struct vault_header_v3 hdr = { .magic = VAULT_V3, .count = MAX_ACCOUNTS };
 	EVP_CIPHER_CTX *ctx = NULL;
 	char tmppath[] = "/etc/pressure/.auth.vault.XXXXXX";
 	int len = 0, clen = 0, fd = -1, rc = -EIO;
 	size_t plain_sz = sizeof(g_accounts);
 
-	rc = derive_aead_key(aead_key, g_master_key, false);
+	if (RAND_bytes(hdr.hkdf_salt, sizeof(hdr.hkdf_salt)) != 1 ||
+	    RAND_bytes(hdr.nonce, sizeof(hdr.nonce)) != 1)
+		return -EIO;
+	rc = derive_aead_key_salted(aead_key, g_master_key, hdr.hkdf_salt,
+				    sizeof(hdr.hkdf_salt), "aes-256-gcm-v3");
 	if (rc < 0)
 		return rc;
 	ciphertext = malloc(plain_sz);
@@ -649,14 +714,13 @@ static int save_vault(void)
 		rc = -ENOMEM;
 		goto out;
 	}
-	if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, aead_key, NULL) != 1 ||
+	if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, aead_key, hdr.nonce) != 1 ||
 	    EVP_EncryptUpdate(ctx, NULL, &len, (const unsigned char *)&hdr,
-			      offsetof(struct vault_header, nonce)) != 1 ||
+			      offsetof(struct vault_header_v3, nonce)) != 1 ||
 	    EVP_EncryptUpdate(ctx, ciphertext, &len,
 			      (const unsigned char *)g_accounts,
 			      (int)plain_sz) != 1 ||
 	    EVP_EncryptFinal_ex(ctx, ciphertext + len, &clen) != 1 ||
-	    EVP_CIPHER_CTX_get_updated_iv(ctx, hdr.nonce, sizeof(hdr.nonce)) != 1 ||
 	    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, hdr.tag) != 1) {
 		rc = -EIO;
 		goto out;
@@ -672,8 +736,7 @@ static int save_vault(void)
 		rc = -errno;
 		goto out_unlink;
 	}
-	rc = label_kernel_path(PRESSURE_FILE_AUTHD_VAULT, 0, "obj:authd_vault",
-			       tmppath);
+	rc = label_kernel_fd(fd, PRESSURE_FILE_AUTHD_VAULT, 0, "obj:authd_vault");
 	if (rc < 0)
 		goto out_unlink;
 	rc = write_all(fd, &hdr, sizeof(hdr));
@@ -716,12 +779,22 @@ out:
 static int load_or_init_vault(void)
 {
 	int kfd, vfd, label_rc;
+	struct stat st;
 
 	mkdir(AUTHD_DIR_PATH, 0700);
-	kfd = open(AUTHD_KEY_PATH, O_RDONLY);
+	kfd = open(AUTHD_KEY_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (kfd >= 0) {
-		int rrc = read_all(kfd, g_master_key, sizeof(g_master_key));
+		int rrc;
 
+		if (fstat(kfd, &st) != 0 || !S_ISREG(st.st_mode) ||
+		    st.st_uid != 0 || (st.st_mode & 0077) != 0) {
+			close(kfd);
+			return -EPERM;
+		}
+		rrc = read_all(kfd, g_master_key, sizeof(g_master_key));
+		if (rrc == 0)
+			rrc = label_kernel_fd(kfd, PRESSURE_FILE_AUTHD_VAULT, 0,
+					      "obj:authd_key");
 		close(kfd);
 		if (rrc < 0)
 			return rrc;
@@ -741,8 +814,7 @@ static int load_or_init_vault(void)
 			unlink(ktmp);
 			return err;
 		}
-		wrc = label_kernel_path(PRESSURE_FILE_AUTHD_VAULT, 0, "obj:authd_key",
-					ktmp);
+		wrc = label_kernel_fd(kfd, PRESSURE_FILE_AUTHD_VAULT, 0, "obj:authd_key");
 		if (wrc == 0)
 			wrc = write_all(kfd, g_master_key, sizeof(g_master_key));
 		if (wrc == 0 && fsync(kfd) < 0 && errno != EINVAL)
@@ -764,68 +836,114 @@ static int load_or_init_vault(void)
 	if (label_rc < 0)
 		return label_rc;
 
-	vfd = open(AUTHD_VAULT_PATH, O_RDONLY);
+	vfd = open(AUTHD_VAULT_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (vfd < 0) {
 		if (errno != ENOENT)
 			return -errno;
 		memset(g_accounts, 0, sizeof(g_accounts));
 		return save_vault();
 	}
+	if (fstat(vfd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 0077) != 0) {
+		close(vfd);
+		return -EPERM;
+	}
 
 	uint8_t aead_key[32];
-	struct vault_header hdr;
+	uint32_t magic = 0, count = 0;
 	size_t plain_sz = sizeof(g_accounts);
 	uint8_t *ciphertext = malloc(plain_sz);
+	struct vault_account *staging = calloc(MAX_ACCOUNTS, sizeof(*staging));
 	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
 	int len = 0, flen = 0, rc = -EIO;
 
-	if (ciphertext && ctx && read_all(vfd, &hdr, sizeof(hdr)) == 0 &&
-	    (hdr.magic == VAULT_V1 || hdr.magic == VAULT_V2) &&
-	    hdr.count == MAX_ACCOUNTS && read_all(vfd, ciphertext, plain_sz) == 0) {
-		bool legacy = hdr.magic == VAULT_V1;
-		const EVP_CIPHER *cipher = legacy ? EVP_chacha20_poly1305() :
-						  EVP_aes_256_gcm();
+	if (ciphertext && staging && ctx &&
+	    read_all(vfd, &magic, sizeof(magic)) == 0 &&
+	    read_all(vfd, &count, sizeof(count)) == 0 &&
+	    count == MAX_ACCOUNTS) {
+		if (magic == VAULT_V3) {
+			struct vault_header_v3 hdr3 = { .magic = magic, .count = count };
 
-		if (legacy && EVP_default_properties_is_fips_enabled(NULL)) {
-			rc = -ENOTSUP;
-		} else if (derive_aead_key(aead_key, g_master_key, legacy) == 0 &&
-		    EVP_DecryptInit_ex(ctx, cipher, NULL, aead_key, hdr.nonce) == 1 &&
-		    (legacy || EVP_DecryptUpdate(ctx, NULL, &len,
-						 (const unsigned char *)&hdr,
-						 offsetof(struct vault_header, nonce)) == 1) &&
-		    EVP_DecryptUpdate(ctx, (unsigned char *)g_accounts, &len,
-				      ciphertext, (int)plain_sz) == 1 &&
-		    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, hdr.tag) == 1 &&
-		    EVP_DecryptFinal_ex(ctx, (unsigned char *)g_accounts + len, &flen) == 1) {
-			rc = 0;
-			if (legacy) {
-				for (int i = 0; i < MAX_ACCOUNTS; i++) {
-					struct vault_account *acc = &g_accounts[i];
+			if (read_all(vfd, hdr3.hkdf_salt, sizeof(hdr3.hkdf_salt)) == 0 &&
+			    read_all(vfd, hdr3.nonce, sizeof(hdr3.nonce)) == 0 &&
+			    read_all(vfd, hdr3.tag, sizeof(hdr3.tag)) == 0 &&
+			    read_all(vfd, ciphertext, plain_sz) == 0 &&
+			    derive_aead_key_salted(aead_key, g_master_key,
+						   hdr3.hkdf_salt,
+						   sizeof(hdr3.hkdf_salt),
+						   "aes-256-gcm-v3") == 0 &&
+			    EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL,
+					       aead_key, hdr3.nonce) == 1 &&
+			    EVP_DecryptUpdate(ctx, NULL, &len,
+					      (const unsigned char *)&hdr3,
+					      offsetof(struct vault_header_v3, nonce)) == 1 &&
+			    EVP_DecryptUpdate(ctx, (unsigned char *)staging, &len,
+					      ciphertext, (int)plain_sz) == 1 &&
+			    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16,
+						hdr3.tag) == 1 &&
+			    EVP_DecryptFinal_ex(ctx, (unsigned char *)staging + len,
+						&flen) == 1) {
+				memcpy(g_accounts, staging, plain_sz);
+				rc = 0;
+			}
+		} else if (magic == VAULT_V1 || magic == VAULT_V2) {
+			struct vault_header hdr = { .magic = magic, .count = count };
+			bool legacy = (magic == VAULT_V1);
+			const EVP_CIPHER *cipher = legacy ? EVP_chacha20_poly1305() :
+							    EVP_aes_256_gcm();
 
-					acc->password_kdf = acc->in_use && !acc->is_daemon ?
-							    PASSWORD_SCRYPT_V1 : PASSWORD_NONE;
+			if (legacy && EVP_default_properties_is_fips_enabled(NULL)) {
+				rc = -ENOTSUP;
+			} else if (read_all(vfd, hdr.nonce, sizeof(hdr.nonce)) == 0 &&
+				   read_all(vfd, hdr.tag, sizeof(hdr.tag)) == 0 &&
+				   read_all(vfd, ciphertext, plain_sz) == 0 &&
+				   derive_aead_key(aead_key, g_master_key, legacy) == 0 &&
+				   EVP_DecryptInit_ex(ctx, cipher, NULL, aead_key,
+						      hdr.nonce) == 1 &&
+				   (legacy || EVP_DecryptUpdate(ctx, NULL, &len,
+								(const unsigned char *)&hdr,
+								offsetof(struct vault_header, nonce)) == 1) &&
+				   EVP_DecryptUpdate(ctx, (unsigned char *)staging, &len,
+						     ciphertext, (int)plain_sz) == 1 &&
+				   EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16,
+						       hdr.tag) == 1 &&
+				   EVP_DecryptFinal_ex(ctx, (unsigned char *)staging + len,
+						       &flen) == 1) {
+				memcpy(g_accounts, staging, plain_sz);
+				rc = 0;
+				if (legacy) {
+					for (int i = 0; i < MAX_ACCOUNTS; i++) {
+						struct vault_account *acc = &g_accounts[i];
+
+						acc->password_kdf = acc->in_use && !acc->is_daemon ?
+								    PASSWORD_SCRYPT_V1 : PASSWORD_NONE;
+					}
 				}
 				rc = save_vault();
 			}
-			if (EVP_default_properties_is_fips_enabled(NULL)) {
-				for (int i = 0; i < MAX_ACCOUNTS; i++) {
-					if (g_accounts[i].in_use &&
-					    g_accounts[i].password_kdf == PASSWORD_SCRYPT_V1) {
-						rc = -ENOTSUP;
-						break;
-					}
+		}
+		if (rc == 0 && EVP_default_properties_is_fips_enabled(NULL)) {
+			for (int i = 0; i < MAX_ACCOUNTS; i++) {
+				if (g_accounts[i].in_use &&
+				    g_accounts[i].password_kdf == PASSWORD_SCRYPT_V1) {
+					rc = -ENOTSUP;
+					break;
 				}
 			}
 		}
 	}
 	OPENSSL_cleanse(aead_key, sizeof(aead_key));
+	if (staging) {
+		OPENSSL_cleanse(staging, plain_sz);
+		free(staging);
+	}
 	if (ctx)
 		EVP_CIPHER_CTX_free(ctx);
 	free(ciphertext);
-	close(vfd);
 	if (rc == 0)
-		rc = label_kernel_path(PRESSURE_FILE_AUTHD_VAULT, 0, "obj:authd_vault",
-				       AUTHD_VAULT_PATH);
+		rc = label_kernel_fd(vfd, PRESSURE_FILE_AUTHD_VAULT, 0,
+				     "obj:authd_vault");
+	close(vfd);
 	return rc;
 }
 
@@ -1293,6 +1411,8 @@ static int sync_posix_files(void)
 	    posix_file_has_name(POSIX_SHADOW_PATH, "root"))
 		return 0;
 
+	bool pw_locked = (lckpwdf() == 0);
+
 	for (int i = 0; i < 3; i++)
 		sb_init(&bufs[i]);
 
@@ -1420,13 +1540,20 @@ out_cleanup:
 out_free:
 	for (int i = 0; i < 3; i++)
 		sb_free(&bufs[i]);
+	if (pw_locked)
+		(void)ulckpwdf();
 	return rc;
 }
 
 static int register_account_in_kernel(const struct vault_account *acc)
 {
 	char line[160];
-	int rc;
+	const char *parent_dir, *leaf_name;
+	int pfd = -1, hfd = -1, rc;
+	struct stat st;
+
+	if (!valid_home_path(acc->home_dir) || !valid_pressure_label(acc->label))
+		return -EINVAL;
 
 	snprintf(line, sizeof(line), "add %u %u %s %s\n",
 		 acc->pub_uid, acc->pub_gid,
@@ -1438,24 +1565,46 @@ static int register_account_in_kernel(const struct vault_account *acc)
 	mkdir("/home", 0755);
 	mkdir("/var", 0755);
 	mkdir("/var/lib", 0755);
-	if (mkdir(acc->home_dir, 0700) < 0 && errno != EEXIST)
-		return -errno;
-	{
-		int hfd = open(acc->home_dir,
-			       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-		if (hfd < 0)
-			return -errno;
-		if (fchown(hfd, acc->pub_uid, acc->pub_gid) < 0) {
-			/* best-effort ownership sync */
-		}
-		(void)fchmod(hfd, 0700);
-		close(hfd);
+
+	if (strncmp(acc->home_dir, "/home/", 6) == 0) {
+		parent_dir = "/home";
+		leaf_name = acc->home_dir + 6;
+	} else if (strncmp(acc->home_dir, "/var/lib/", 9) == 0) {
+		parent_dir = "/var/lib";
+		leaf_name = acc->home_dir + 9;
+	} else {
+		return -EINVAL;
 	}
 
+	pfd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (pfd < 0)
+		return -errno;
+	if (mkdirat(pfd, leaf_name, 0700) < 0 && errno != EEXIST) {
+		rc = -errno;
+		close(pfd);
+		return rc;
+	}
+	hfd = openat(pfd, leaf_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	close(pfd);
+	if (hfd < 0)
+		return -errno;
+	if (fstat(hfd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    (st.st_uid != 0 && st.st_uid != acc->pub_uid)) {
+		close(hfd);
+		return -EPERM;
+	}
+	if (fchown(hfd, acc->pub_uid, acc->pub_gid) < 0) {
+		/* best-effort ownership sync */
+	}
+	(void)fchmod(hfd, 0700);
+
 	/* Hard-stop lock directory in kernel to this user/daemon's secret kpriv_uid! */
-	return label_kernel_path(PRESSURE_FILE_USER_PRIVATE |
-				 (acc->is_daemon ? 0 : PRESSURE_FILE_LOCAL_ONLY),
-				 acc->pub_uid, acc->label, acc->home_dir);
+	rc = label_kernel_fd(hfd,
+			     PRESSURE_FILE_USER_PRIVATE |
+			     (acc->is_daemon ? 0 : PRESSURE_FILE_LOCAL_ONLY),
+			     acc->pub_uid, acc->label);
+	close(hfd);
+	return rc;
 }
 
 static void handle_client(int cfd)
@@ -1465,11 +1614,13 @@ static void handle_client(int cfd)
 	struct authd_request req;
 	struct authd_response resp = { .magic = AUTHD_PROTO_MAGIC };
 
-	getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &peer, &ulen);
-	if (read(cfd, &req, sizeof(req)) != (ssize_t)sizeof(req) ||
+	if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &peer, &ulen) != 0 ||
+	    ulen != sizeof(peer))
+		peer.uid = (uid_t)-1;
+	if (read_all(cfd, &req, sizeof(req)) != 0 ||
 	    req.magic != AUTHD_PROTO_MAGIC) {
 		resp.status = -EINVAL;
-		if (write(cfd, &resp, sizeof(resp)) < 0) {}
+		(void)write_all(cfd, &resp, sizeof(resp));
 		return;
 	}
 
@@ -1503,6 +1654,22 @@ static void handle_client(int cfd)
 			resp.status = -EINVAL;
 			snprintf(resp.message, sizeof(resp.message),
 				 "invalid character in home_dir or label");
+			break;
+		}
+		if (req.home_dir[0]) {
+			const char *base = strrchr(req.home_dir, '/');
+
+			if (!base || strcmp(base + 1, req.username) != 0) {
+				resp.status = -EINVAL;
+				snprintf(resp.message, sizeof(resp.message),
+					 "home_dir leaf must match username");
+				break;
+			}
+		}
+		if (!req.is_daemon && strlen(req.password) < 8) {
+			resp.status = -EINVAL;
+			snprintf(resp.message, sizeof(resp.message),
+				 "human account password must be at least 8 characters");
 			break;
 		}
 		if (find_account(req.username)) {
@@ -1555,6 +1722,13 @@ static void handle_client(int cfd)
 		else
 			snprintf(acc->label, sizeof(acc->label),
 				 "subj:user_%.21s", req.username);
+		if (!valid_pressure_label(acc->label)) {
+			OPENSSL_cleanse(acc, sizeof(*acc));
+			resp.status = -EINVAL;
+			snprintf(resp.message, sizeof(resp.message),
+				 "invalid derived Pressure label");
+			break;
+		}
 
 		if (req.home_dir[0])
 			snprintf(acc->home_dir, sizeof(acc->home_dir), "%s",
@@ -1573,7 +1747,7 @@ static void handle_client(int cfd)
 				 "CSPRNG salt generation failed");
 			break;
 		}
-		if (!acc->is_daemon && req.password[0]) {
+		if (!acc->is_daemon) {
 			acc->password_kdf = PASSWORD_PBKDF2_SHA256;
 			if (derive_password_hash(req.password, acc->salt,
 						 acc->pass_hash, acc->password_kdf) < 0) {
@@ -1635,8 +1809,12 @@ static void handle_client(int cfd)
 			resp.status = -EPERM;
 			break;
 		}
-		if (!acc) {
-			resp.status = -ENOENT;
+		if (!acc || acc->is_daemon) {
+			resp.status = !acc ? -ENOENT : -EINVAL;
+			break;
+		}
+		if (strlen(req.password) < 8) {
+			resp.status = -EINVAL;
 			break;
 		}
 		old_kdf = acc->password_kdf;
@@ -1684,7 +1862,13 @@ static void handle_client(int cfd)
 		break;
 	}
 	case AUTHD_REQ_LOOKUP: {
-		struct vault_account *acc = find_account(req.username);
+		struct vault_account *acc;
+
+		if (peer.uid != 0) {
+			resp.status = -EPERM;
+			break;
+		}
+		acc = find_account(req.username);
 		if (!acc) {
 			resp.status = -ENOENT;
 			break;
@@ -1700,19 +1884,28 @@ static void handle_client(int cfd)
 	case AUTHD_REQ_LOGIN: {
 		struct vault_account *acc = find_account(req.username);
 		uint8_t cand_hash[PASSWORD_HASH_LEN];
+		static const uint8_t dummy_salt[PASSWORD_SALT_LEN] = {
+			0x70, 0x72, 0x65, 0x73, 0x73, 0x75, 0x72, 0x65
+		};
 
 		/*
 		 * Only root login/PAM helpers (login, sshd, setuid-root press)
-		 * may mint kernel UID tickets or bind physical TTY seats.
+		 * may verify credentials or mint kernel UID session tickets.
 		 */
-		if (req.target_pid < 0 || (req.target_pid > 0 && peer.uid != 0)) {
+		if (req.target_pid < 0 || peer.uid != 0) {
 			resp.status = -EPERM;
 			snprintf(resp.message, sizeof(resp.message),
-				 "only root login services may mint session tickets");
+				 "only root login services may authenticate or mint session tickets");
 			break;
 		}
 		if (!acc || acc->is_daemon) {
+			(void)derive_password_hash(req.password, dummy_salt,
+						   cand_hash, PASSWORD_PBKDF2_SHA256);
+			OPENSSL_cleanse(cand_hash, sizeof(cand_hash));
+			usleep(100000);
 			resp.status = -EACCES;
+			snprintf(resp.message, sizeof(resp.message),
+				 "invalid credentials");
 			break;
 		}
 		if (derive_password_hash(req.password, acc->salt, cand_hash, acc->password_kdf) < 0 ||
@@ -1780,6 +1973,7 @@ static void handle_client(int cfd)
 	}
 	case AUTHD_REQ_START_DAEMON: {
 		struct vault_account *acc = find_account(req.username);
+		const char *use_label;
 		char grant_cmd[192];
 
 		if (peer.uid != 0) {
@@ -1790,16 +1984,21 @@ static void handle_client(int cfd)
 			resp.status = -ENOENT;
 			break;
 		}
+		if (req.label[0] && !valid_pressure_label(req.label)) {
+			resp.status = -EINVAL;
+			break;
+		}
+		use_label = req.label[0] ? req.label : acc->label;
 		snprintf(grant_cmd, sizeof(grant_cmd),
 			 "grant %d %u %s 0:0 %s\n",
 			 req.target_pid, acc->pub_uid,
 			 req.force_remote ? "remote" : "local",
-			 req.label[0] ? req.label : acc->label);
+			 use_label);
 		resp.status = secfs_write("auth_grant", grant_cmd);
 		resp.pub_uid = acc->pub_uid;
 		resp.pub_gid = acc->pub_gid;
 		resp.is_daemon = 1;
-		snprintf(resp.label, sizeof(resp.label), "%s", acc->label);
+		snprintf(resp.label, sizeof(resp.label), "%s", use_label);
 		snprintf(resp.home_dir, sizeof(resp.home_dir), "%s", acc->home_dir);
 		break;
 	}
@@ -1807,13 +2006,18 @@ static void handle_client(int cfd)
 		char cmd[64];
 		int target;
 
-		if (peer.uid != 0 && req.target_pid > 0 &&
-		    req.target_pid != (int32_t)peer.pid) {
+		if (peer.uid != 0 &&
+		    (req.target_pid < 0 ||
+		     (req.target_pid > 0 && req.target_pid != (int32_t)peer.pid))) {
 			resp.status = -EPERM;
 			break;
 		}
 		target = (peer.uid == 0 && req.target_pid > 0) ?
 			 req.target_pid : (int)peer.pid;
+		if (target <= 0) {
+			resp.status = -EINVAL;
+			break;
+		}
 		snprintf(cmd, sizeof(cmd), "release_pid %d\n", target);
 		resp.status = secfs_write("auth_grant", cmd);
 		break;
@@ -1824,7 +2028,7 @@ static void handle_client(int cfd)
 	}
 
 	OPENSSL_cleanse(req.password, sizeof(req.password));
-	if (write(cfd, &resp, sizeof(resp)) < 0) {}
+	(void)write_all(cfd, &resp, sizeof(resp));
 }
 
 static bool is_fips_provider(const OSSL_PROVIDER *provider)
@@ -1884,6 +2088,9 @@ int main(int argc, char **argv)
 	struct sockaddr_un sun = { .sun_family = AF_UNIX };
 	char errbuf[192] = "";
 	int sfd, rc;
+
+	(void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+	umask(0077);
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--daemon") == 0)
@@ -1991,7 +2198,7 @@ int main(int argc, char **argv)
 	}
 	snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", AUTHD_SOCK_PATH);
 	if (bind(sfd, (struct sockaddr *)&sun, sizeof(sun)) < 0 ||
-	    chmod(AUTHD_SOCK_PATH, 0666) < 0 ||
+	    chmod(AUTHD_SOCK_PATH, 0600) < 0 ||
 	    listen(sfd, 32) < 0) {
 		perror("bind/listen authd.sock");
 		close(sfd);

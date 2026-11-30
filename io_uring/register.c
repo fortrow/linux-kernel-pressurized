@@ -15,6 +15,7 @@
 #include <linux/uaccess.h>
 #include <linux/nospec.h>
 #include <linux/compat.h>
+#include <linux/security.h>
 #include <linux/io_uring.h>
 #include <linux/io_uring_types.h>
 
@@ -1091,6 +1092,10 @@ SYSCALL_DEFINE4(io_uring_register, unsigned int, fd, unsigned int, opcode,
 
 	if (opcode >= IORING_REGISTER_LAST)
 		return -EINVAL;
+
+	ret = security_uring_allowed();
+	if (unlikely(ret))
+		return ret;
 
 	if (fd == -1)
 		return io_uring_register_blind(opcode, arg, nr_args);

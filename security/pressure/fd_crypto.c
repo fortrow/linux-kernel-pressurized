@@ -125,7 +125,8 @@ void pressure_enable_task_fd_crypto(struct task_struct *tsk)
 			 * permanently clears PRESSURE_FDSLOT_PREOPENED.
 			 */
 			for (i = 3; i < fdt->max_fds; i++) {
-				if (rcu_access_pointer(fdt->fd[i]) != NULL &&
+				if ((rcu_access_pointer(fdt->fd[i]) != NULL ||
+				     test_bit(i, fdt->open_fds)) &&
 				    fdt->pg_slots[i].nonce == 0)
 					WRITE_ONCE(fdt->pg_slots[i].flags,
 						   PRESSURE_FDSLOT_PREOPENED);
@@ -264,13 +265,14 @@ static void record_violation(struct task_struct *tsk,
 			     enum pressure_violation_reason reason,
 			     u32 extra_val, const char *detail,
 			     const char *subject, const char *device,
-			     u32 unix_op, const char *peer)
+			     u32 unix_op, const char *peer,
+			     bool count_strike)
 {
 	const struct cred *cred;
 	struct pressure_task_blob *tblob;
 	struct pressure_audit_entry *ent;
 	unsigned long flags;
-	int strikes = 1;
+	int strikes = 0;
 	bool killed = false;
 	uid_t pub_uid = 0;
 	u8 prov = 0;
@@ -278,21 +280,41 @@ static void record_violation(struct task_struct *tsk,
 
 	if (!tsk)
 		tsk = current;
+	if (tsk->flags & PF_KTHREAD)
+		count_strike = false;
 
 	tblob = pressure_task(tsk);
-	if (tblob)
-		strikes = atomic_inc_return(&tblob->strikes);
+	if (tblob) {
+		if (count_strike)
+			strikes = atomic_inc_return(&tblob->strikes);
+		else
+			strikes = atomic_read(&tblob->strikes);
+	}
 
 	rcu_read_lock();
 	cred = __task_cred(tsk);
 	pub_uid = from_kuid_munged(&init_user_ns, cred->uid);
 	prov = pressure_effective_prov(tsk, cred);
-	if (tsk->real_parent)
+	if (tsk->real_parent) {
 		ppid = task_tgid_nr(tsk->real_parent);
+		/* Propagate bad-token brute-force strikes to same-key parent */
+		if (count_strike && reason == PVIO_BAD_FD_TOKEN &&
+		    !is_global_init(tsk->real_parent)) {
+			struct pressure_task_blob *ptb =
+				pressure_task(tsk->real_parent);
+			if (ptb && tsk->files && tsk->real_parent->files &&
+			    READ_ONCE(tsk->real_parent->files->pressure_fd_mode) &&
+			    !memcmp(&tsk->files->pressure_fd_key,
+				    &tsk->real_parent->files->pressure_fd_key,
+				    sizeof(siphash_key_t)))
+				atomic_inc(&ptb->strikes);
+		}
+	}
 	rcu_read_unlock();
 
-	if (READ_ONCE(pressure_enforce) && strikes >= PRESSURE_MAX_STRIKES &&
-	    !is_global_init(tsk) &&
+	if (count_strike && READ_ONCE(pressure_enforce) &&
+	    strikes >= PRESSURE_MAX_STRIKES &&
+	    !is_global_init(tsk) && !(tsk->flags & PF_KTHREAD) &&
 	    task_tgid_nr(tsk) != READ_ONCE(pressure_authd_pid)) {
 		killed = true;
 		atomic64_inc(&total_sigkills);
@@ -338,7 +360,16 @@ void pressure_record_violation(struct task_struct *tsk,
 			       enum pressure_violation_reason reason,
 			       u32 extra_val, const char *detail)
 {
-	record_violation(tsk, reason, extra_val, detail, NULL, NULL, 0, NULL);
+	record_violation(tsk, reason, extra_val, detail, NULL, NULL, 0, NULL,
+			 true);
+}
+
+void pressure_record_audit_nostrike(struct task_struct *tsk,
+				    enum pressure_violation_reason reason,
+				    u32 extra_val, const char *detail)
+{
+	record_violation(tsk, reason, extra_val, detail, NULL, NULL, 0, NULL,
+			 false);
 }
 
 void pressure_record_object_denial(u32 events, const char *object,
@@ -352,7 +383,8 @@ void pressure_record_object_denial(u32 events, const char *object,
 		subject = NULL;
 		device = NULL;
 	}
-	record_violation(current, PVIO_POLICY_DENY, events, object, subject, device, 0, NULL);
+	record_violation(current, PVIO_POLICY_DENY, events, object, subject,
+			 device, 0, NULL, true);
 }
 
 void pressure_record_unix_denial(u16 type, u32 operation, const char *endpoint,
@@ -365,11 +397,11 @@ void pressure_record_unix_denial(u16 type, u32 operation, const char *endpoint,
 	    strspn(device, allowed) != strlen(device) ||
 	    (peer && strspn(peer, allowed) != strlen(peer))) {
 		record_violation(current, PVIO_UNIX_SOCKET_DENY, type, endpoint,
-				 NULL, NULL, 0, NULL);
+				 NULL, NULL, 0, NULL, true);
 		return;
 	}
 	record_violation(current, PVIO_UNIX_SOCKET_DENY, type, endpoint,
-			 subject, device, operation, peer);
+			 subject, device, operation, peer, true);
 }
 
 void pressure_vfs_report_bad_fd(unsigned int bad_fd, int reason)

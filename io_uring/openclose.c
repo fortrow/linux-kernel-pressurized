@@ -246,7 +246,19 @@ int io_close(struct io_kiocb *req, unsigned int issue_flags)
 	}
 
 	spin_lock(&files->file_lock);
-	file = files_lookup_fd_locked(files, close->fd);
+	{
+		unsigned int priv_fd = close->fd;
+		bool forged = false;
+
+		if (pressure_vfs_decode_fd_rcu(files, close->fd, &priv_fd,
+					       &forged) < 0) {
+			spin_unlock(&files->file_lock);
+			if (forged)
+				pressure_vfs_report_bad_fd(close->fd, 1);
+			goto err;
+		}
+		file = files_lookup_fd_locked(files, priv_fd);
+	}
 	if (!file || io_is_uring_fops(file)) {
 		spin_unlock(&files->file_lock);
 		goto err;

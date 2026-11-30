@@ -403,10 +403,16 @@ int ip_mc_output(struct net *net, struct sock *sk, struct sk_buff *skb)
 #endif
 		   ) {
 			struct sk_buff *newskb = skb_clone(skb, GFP_ATOMIC);
-			if (newskb)
-				NF_HOOK(NFPROTO_IPV4, NF_INET_POST_ROUTING,
-					net, sk, newskb, NULL, newskb->dev,
-					ip_mc_finish_output);
+			if (newskb) {
+				if (unlikely(pressure_sfw_pkt_run(
+					SFW_CHAIN_POSTROUTING, net, sk, newskb,
+					NULL, newskb->dev) < 0))
+					kfree_skb(newskb);
+				else
+					NF_HOOK(NFPROTO_IPV4, NF_INET_POST_ROUTING,
+						net, sk, newskb, NULL, newskb->dev,
+						ip_mc_finish_output);
+			}
 		}
 
 		/* Multicasts with ttl 0 must not go beyond the host */
@@ -419,10 +425,23 @@ int ip_mc_output(struct net *net, struct sock *sk, struct sk_buff *skb)
 
 	if (rt->rt_flags&RTCF_BROADCAST) {
 		struct sk_buff *newskb = skb_clone(skb, GFP_ATOMIC);
-		if (newskb)
-			NF_HOOK(NFPROTO_IPV4, NF_INET_POST_ROUTING,
-				net, sk, newskb, NULL, newskb->dev,
-				ip_mc_finish_output);
+		if (newskb) {
+			if (unlikely(pressure_sfw_pkt_run(
+				SFW_CHAIN_POSTROUTING, net, sk, newskb,
+				NULL, newskb->dev) < 0))
+				kfree_skb(newskb);
+			else
+				NF_HOOK(NFPROTO_IPV4, NF_INET_POST_ROUTING,
+					net, sk, newskb, NULL, newskb->dev,
+					ip_mc_finish_output);
+		}
+	}
+
+	if (!(IPCB(skb)->flags & IPSKB_REROUTED) &&
+	    unlikely(pressure_sfw_pkt_run(SFW_CHAIN_POSTROUTING, net, sk, skb,
+					  NULL, skb->dev) < 0)) {
+		kfree_skb(skb);
+		return -EPERM;
 	}
 
 	return NF_HOOK_COND(NFPROTO_IPV4, NF_INET_POST_ROUTING,

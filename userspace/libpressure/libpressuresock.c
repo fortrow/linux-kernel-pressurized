@@ -56,6 +56,17 @@ static int recv_all_exact(int fd, void *buf, size_t len)
 	return 0;
 }
 
+static int recv_resp_hdr(int fd, struct sfw_resp_hdr *resp)
+{
+	if (recv_all_exact(fd, resp, sizeof(*resp)) < 0)
+		return -1;
+	if (resp->magic != SFW_PROTO_MAGIC) {
+		errno = EPROTO;
+		return -1;
+	}
+	return 0;
+}
+
 static int open_mux_channel_flags(int sock_flags)
 {
 	struct sockaddr_un sun = { .sun_family = AF_UNIX };
@@ -163,8 +174,8 @@ int pg_socket_ex(int domain, int type, int protocol, uint16_t sfw_flags,
 	if (ufd < 0)
 		return -1;
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0 || resp.status < 0) {
-		int err = resp.status < 0 ? -resp.status : EIO;
+	    recv_resp_hdr(ufd, &resp) < 0 || resp.status < 0) {
+		int err = resp.status < 0 ? -resp.status : (errno ? errno : EIO);
 
 		close(ufd);
 		errno = err;
@@ -194,7 +205,7 @@ int pg_bind_sa(int ufd, const struct sockaddr *addr, socklen_t addrlen,
 	if (ifname)
 		snprintf(req.ifname, sizeof(req.ifname), "%s", ifname);
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -225,7 +236,7 @@ int pg_listen_flags(int ufd, uint16_t sfw_flags, uint64_t *listener_token_out)
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -260,9 +271,9 @@ int pg_accept_sa_ex(int listen_ufd, uint64_t listener_token,
 	if (new_ufd < 0)
 		return -1;
 	if (send_all_nosig(new_ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(new_ufd, &resp, sizeof(resp)) < 0 ||
+	    recv_resp_hdr(new_ufd, &resp) < 0 ||
 	    resp.status < 0) {
-		int err = resp.status < 0 ? -resp.status : EIO;
+		int err = resp.status < 0 ? -resp.status : (errno ? errno : EIO);
 
 		close(new_ufd);
 		errno = err;
@@ -327,7 +338,7 @@ int pg_connect_sa_flags(int ufd, const struct sockaddr *addr, socklen_t addrlen,
 	if (ifname)
 		snprintf(req.ifname, sizeof(req.ifname), "%s", ifname);
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -372,7 +383,7 @@ ssize_t pg_send_flags(int ufd, const void *buf, size_t len, uint16_t sfw_flags)
 
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
 	    (len > 0 && send_all_nosig(ufd, buf, len) < 0) ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -396,11 +407,20 @@ ssize_t pg_recv(int ufd, void *buf, size_t len, uint16_t sfw_flags)
 	};
 	struct sfw_resp_hdr resp = {};
 
+	if (len > 0 && !buf) {
+		errno = EFAULT;
+		return -1;
+	}
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
+		return -1;
+	}
+	if (resp.payload_len > req.payload_len || resp.payload_len > len ||
+	    resp.payload_len > 65536U) {
+		errno = EPROTO;
 		return -1;
 	}
 	if (resp.payload_len > 0 &&
@@ -433,7 +453,7 @@ ssize_t pg_sendto_sa(int ufd, const void *buf, size_t len, uint16_t sfw_flags,
 		snprintf(req.ifname, sizeof(req.ifname), "%s", ifname);
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
 	    (len > 0 && send_all_nosig(ufd, buf, len) < 0) ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -453,11 +473,20 @@ ssize_t pg_recvfrom_sa(int ufd, void *buf, size_t len, uint16_t sfw_flags,
 	};
 	struct sfw_resp_hdr resp = {};
 
+	if (len > 0 && !buf) {
+		errno = EFAULT;
+		return -1;
+	}
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
+		return -1;
+	}
+	if (resp.payload_len > req.payload_len || resp.payload_len > len ||
+	    resp.payload_len > 65536U) {
+		errno = EPROTO;
 		return -1;
 	}
 	if (resp.payload_len > 0 &&
@@ -476,7 +505,7 @@ int pg_poll_events(int ufd)
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -494,7 +523,7 @@ int pg_getsockname_sa(int ufd, struct sockaddr_storage *out, socklen_t *len_out)
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -513,7 +542,7 @@ int pg_getpeername_sa(int ufd, struct sockaddr_storage *out, socklen_t *len_out)
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -534,7 +563,7 @@ int pg_setsockopt_int(int ufd, uint16_t sfw_opt_id, int val)
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -553,7 +582,7 @@ int pg_shutdown(int ufd, int how)
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ufd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ufd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ufd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -594,7 +623,7 @@ int pg_ctrl_bind_sa(int ctrl_fd, uint64_t token, const struct sockaddr *addr,
 	if (ifname)
 		snprintf(req.ifname, sizeof(req.ifname), "%s", ifname);
 	if (send_all_nosig(ctrl_fd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ctrl_fd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ctrl_fd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -619,7 +648,7 @@ int pg_ctrl_connect_sa(int ctrl_fd, uint64_t token, const struct sockaddr *addr,
 	if (ifname)
 		snprintf(req.ifname, sizeof(req.ifname), "%s", ifname);
 	if (send_all_nosig(ctrl_fd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ctrl_fd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ctrl_fd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -646,7 +675,7 @@ ssize_t pg_ctrl_send_flags(int ctrl_fd, uint64_t token, const void *buf,
 	req.payload_len = (uint32_t)len;
 	if (send_all_nosig(ctrl_fd, &req, sizeof(req)) < 0 ||
 	    (len > 0 && send_all_nosig(ctrl_fd, buf, len) < 0) ||
-	    recv_all_exact(ctrl_fd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ctrl_fd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -681,7 +710,7 @@ ssize_t pg_ctrl_sendto_sa(int ctrl_fd, uint64_t token, const void *buf,
 		snprintf(req.ifname, sizeof(req.ifname), "%s", ifname);
 	if (send_all_nosig(ctrl_fd, &req, sizeof(req)) < 0 ||
 	    (len > 0 && send_all_nosig(ctrl_fd, buf, len) < 0) ||
-	    recv_all_exact(ctrl_fd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ctrl_fd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -702,7 +731,7 @@ int pg_ctrl_getsockname_sa(int ctrl_fd, uint64_t token,
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ctrl_fd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ctrl_fd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ctrl_fd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -724,7 +753,7 @@ int pg_ctrl_getpeername_sa(int ctrl_fd, uint64_t token,
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ctrl_fd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ctrl_fd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ctrl_fd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -748,7 +777,7 @@ int pg_ctrl_setsockopt_int(int ctrl_fd, uint64_t token, uint16_t sfw_opt_id,
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ctrl_fd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ctrl_fd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ctrl_fd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;
@@ -769,7 +798,7 @@ int pg_ctrl_shutdown(int ctrl_fd, uint64_t token, int how)
 	struct sfw_resp_hdr resp = {};
 
 	if (send_all_nosig(ctrl_fd, &req, sizeof(req)) < 0 ||
-	    recv_all_exact(ctrl_fd, &resp, sizeof(resp)) < 0)
+	    recv_resp_hdr(ctrl_fd, &resp) < 0)
 		return -1;
 	if (resp.status < 0) {
 		errno = -resp.status;

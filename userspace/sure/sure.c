@@ -438,6 +438,17 @@ int main(int argc, char **argv)
 			return 1;
 		}
 
+		int tfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		struct stat tst;
+		if (tfd < 0 || fstat(tfd, &tst) != 0 ||
+		    (!S_ISREG(tst.st_mode) && !S_ISDIR(tst.st_mode))) {
+			if (tfd >= 0)
+				close(tfd);
+			fprintf(stderr, "sure file-label: cannot open non-symlink file/dir '%s'\n",
+				path);
+			return 1;
+		}
+
 		for (int i = 4; i < argc; i++) {
 			if (strcmp(argv[i], "--local-only") == 0)
 				flags |= PRESSURE_FILE_LOCAL_ONLY;
@@ -453,12 +464,14 @@ int main(int argc, char **argv)
 				has_sha = true;
 				flags |= PRESSURE_FILE_HASH_PINNED;
 				if (strcmp(hs, "auto") == 0) {
-					if (sure_sha256_file(path, sha_raw, sha_hex) < 0) {
+					if (sure_sha256_fd(tfd, sha_raw, sha_hex) < 0) {
+						close(tfd);
 						fprintf(stderr, "sure file-label: cannot hash '%s'\n", path);
 						return 1;
 					}
 				} else {
 					if (!sure_hex_to_bytes32(hs, sha_raw)) {
+						close(tfd);
 						fprintf(stderr, "sure file-label: invalid sha256 '%s'\n", hs);
 						return 1;
 					}
@@ -467,6 +480,7 @@ int main(int argc, char **argv)
 			} else if (strcmp(argv[i], "--mls") == 0 && i + 1 < argc) {
 				const char *ms = argv[++i];
 				if (!sure_parse_mls_spec(ms, &mls_min, &mls_max, &mls_cats)) {
+					close(tfd);
 					fprintf(stderr, "sure file-label: invalid mls '%s'\n", ms);
 					return 1;
 				}
@@ -489,15 +503,15 @@ int main(int argc, char **argv)
 			if (has_sha)
 				memcpy(xd2.sha256, sha_raw, 32);
 			snprintf(xd2.label, sizeof(xd2.label), "%s", label);
-			(void)setxattr(path, XATTR_NAME_PRESSURE, &xd2, sizeof(xd2), 0);
+			(void)fsetxattr(tfd, XATTR_NAME_PRESSURE, &xd2, sizeof(xd2), 0);
 
 			snprintf(cmd, sizeof(cmd),
-				 "v2 %x %u %u %u %llx %s %s %s\n",
+				 "v2 %x %u %u %u %llx %s %s /proc/self/fd/%d\n",
 				 flags, owner_uid,
 				 (unsigned int)xd2.mls_min_level,
 				 (unsigned int)xd2.mls_max_level,
 				 (unsigned long long)xd2.mls_cats,
-				 sha_hex, label, path);
+				 sha_hex, label, tfd);
 		} else {
 			struct pressure_xattr_disk xd = {
 				.magic = PRESSURE_XATTR_MAGIC,
@@ -506,13 +520,14 @@ int main(int argc, char **argv)
 				.owner_pub_uid = owner_uid,
 			};
 			snprintf(xd.label, sizeof(xd.label), "%s", label);
-			(void)setxattr(path, XATTR_NAME_PRESSURE, &xd, sizeof(xd), 0);
+			(void)fsetxattr(tfd, XATTR_NAME_PRESSURE, &xd, sizeof(xd), 0);
 
-			snprintf(cmd, sizeof(cmd), "%x %u %s %s\n",
-				 flags, owner_uid, label, path);
+			snprintf(cmd, sizeof(cmd), "%x %u %s /proc/self/fd/%d\n",
+				 flags, owner_uid, label, tfd);
 		}
 
 		int rc = write_secfs("label_path", cmd);
+		close(tfd);
 		if (rc < 0) {
 			fprintf(stderr, "sure file-label failed: %s\n", strerror(-rc));
 			return 1;

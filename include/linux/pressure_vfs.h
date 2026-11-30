@@ -15,6 +15,8 @@
 struct files_struct;
 struct fdtable;
 struct file;
+struct sock;
+struct socket;
 
 struct pressure_fd_slot {
 	u16 nonce;
@@ -38,6 +40,8 @@ void pressure_vfs_init_files_key(struct files_struct *files,
 				 const struct files_struct *oldf);
 bool pressure_vfs_allow_fixed_dup2(unsigned int newfd);
 void pressure_vfs_report_bad_fd(unsigned int bad_fd, int reason);
+int pressure_vfs_scm_carrier_check(struct sock *sk);
+void pressure_vfs_post_sock_recv(struct socket *sock);
 #else
 static inline int pressure_vfs_encode_new_fd(struct files_struct *files,
 					     struct fdtable *fdt,
@@ -79,6 +83,15 @@ static inline bool pressure_vfs_allow_fixed_dup2(unsigned int newfd)
 }
 static inline void pressure_vfs_report_bad_fd(unsigned int bad_fd, int reason)
 {
+}
+static inline int pressure_vfs_scm_carrier_check(struct sock *sk)
+{
+	(void)sk;
+	return 0;
+}
+static inline void pressure_vfs_post_sock_recv(struct socket *sock)
+{
+	(void)sock;
 }
 #endif /* CONFIG_SECURITY_PRESSURE */
 

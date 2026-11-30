@@ -58,6 +58,7 @@
 #include <linux/socket.h>
 #include <linux/file.h>
 #include <linux/splice.h>
+#include <linux/pressure_vfs.h>
 #include <linux/net.h>
 #include <linux/interrupt.h>
 #include <linux/thread_info.h>
@@ -1170,7 +1171,12 @@ int sock_recvmsg(struct socket *sock, struct msghdr *msg, int flags)
 {
 	int err = security_socket_recvmsg(sock, msg, msg_data_left(msg), flags);
 
-	return err ?: sock_recvmsg_nosec(sock, msg, flags);
+	if (unlikely(err))
+		return err;
+	err = sock_recvmsg_nosec(sock, msg, flags);
+	if (err >= 0)
+		pressure_vfs_post_sock_recv(sock);
+	return err;
 }
 EXPORT_SYMBOL(sock_recvmsg);
 
@@ -1205,12 +1211,24 @@ static ssize_t sock_splice_read(struct file *file, loff_t *ppos,
 {
 	struct socket *sock = file->private_data;
 	const struct proto_ops *ops;
+	struct msghdr msg = {};
+	ssize_t ret;
+	int err;
+
+	err = security_socket_recvmsg(sock, &msg, len,
+				      (flags & SPLICE_F_NONBLOCK) ?
+				      MSG_DONTWAIT : 0);
+	if (unlikely(err))
+		return err;
 
 	ops = READ_ONCE(sock->ops);
 	if (unlikely(!ops->splice_read))
-		return copy_splice_read(file, ppos, pipe, len, flags);
-
-	return ops->splice_read(sock, ppos, pipe, len, flags);
+		ret = copy_splice_read(file, ppos, pipe, len, flags);
+	else
+		ret = ops->splice_read(sock, ppos, pipe, len, flags);
+	if (ret >= 0)
+		pressure_vfs_post_sock_recv(sock);
+	return ret;
 }
 
 static void sock_splice_eof(struct file *file)

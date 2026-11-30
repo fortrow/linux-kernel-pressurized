@@ -11,19 +11,32 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
 #include "../../include/uapi/linux/sfw.h"
 
+static bool valid_cli_tok(const char *s)
+{
+	if (!s || !s[0] || strlen(s) >= 80)
+		return false;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		if (*p <= 0x20 || *p >= 0x7f)
+			return false;
+	}
+	return true;
+}
+
 static int parse_dir(const char *s)
 {
+	if (strcmp(s, "any") == 0 || strcmp(s, "*") == 0) return SFW_DIR_ANY;
 	if (strcmp(s, "bind") == 0)    return SFW_DIR_BIND;
 	if (strcmp(s, "connect") == 0) return SFW_DIR_CONNECT;
 	if (strcmp(s, "send") == 0)    return SFW_DIR_SEND;
 	if (strcmp(s, "recv") == 0)    return SFW_DIR_RECV;
-	return SFW_DIR_ANY;
+	return -1;
 }
 
 static void dump_file(const char *path, const char *title)
@@ -82,6 +95,14 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	for (int i = 1; i < argc; i++) {
+		if (!valid_cli_tok(argv[i])) {
+			fprintf(stderr, "sfw: invalid argument '%s' (whitespace/control characters forbidden)\n",
+				argv[i] ? argv[i] : "");
+			return 1;
+		}
+	}
+
 	if (strcmp(argv[1], "list") == 0 || strcmp(argv[1], "status") == 0) {
 		dump_file("/sys/kernel/security/pressure/sfw_rules",
 			  "sfw AF_UNIX Socket Worker Rules");
@@ -116,12 +137,20 @@ int main(int argc, char **argv)
 		if (strcmp(argv[2], "flush") == 0)
 			return write_file_str("/proc/pressure_sfw/nat", "flush\n") < 0 ? 1 : 0;
 		if (strcmp(argv[2], "add") == 0 && argc >= 6) {
-			char cmd[240] = "add";
+			char cmd[256];
+			size_t used = (size_t)snprintf(cmd, sizeof(cmd), "add");
+
 			for (int i = 3; i < argc; i++) {
-				strncat(cmd, " ", sizeof(cmd) - strlen(cmd) - 1);
-				strncat(cmd, argv[i], sizeof(cmd) - strlen(cmd) - 1);
+				int n = snprintf(cmd + used, sizeof(cmd) - used,
+						 " %s", argv[i]);
+				if (n < 0 || (size_t)n >= sizeof(cmd) - used - 1) {
+					fprintf(stderr, "sfw: NAT rule too long\n");
+					return 1;
+				}
+				used += (size_t)n;
 			}
-			strncat(cmd, "\n", sizeof(cmd) - strlen(cmd) - 1);
+			cmd[used++] = '\n';
+			cmd[used] = '\0';
 			if (write_file_str("/proc/pressure_sfw/nat", cmd) < 0)
 				return 1;
 			printf("sfw: live NAT rule added: %s", cmd);
@@ -175,6 +204,12 @@ int main(int argc, char **argv)
 	if ((strcmp(argv[1], "allow") == 0 || strcmp(argv[1], "deny") == 0) &&
 	    argc >= 9) {
 		char cmd[256];
+		int dir = parse_dir(argv[2]);
+
+		if (dir < 0) {
+			usage(argv[0]);
+			return 1;
+		}
 		if (argc == 9 && strchr(argv[4], '/') != NULL &&
 		    strchr(argv[4], ':') != NULL) {
 			/* Shorthand IPv6 CIDR: sfw allow connect 0 2001:db8::/64 80 80 dev:net_ext 1 */
@@ -183,7 +218,7 @@ int main(int argc, char **argv)
 			char *slash = strchr(ipbuf, '/');
 			*slash++ = '\0';
 			snprintf(cmd, sizeof(cmd), "inet6 %s %d %s %s %s %s %s %s %s\n",
-				 argv[1], parse_dir(argv[2]), argv[3], ipbuf,
+				 argv[1], dir, argv[3], ipbuf,
 				 slash, argv[5], argv[6], argv[7], argv[8]);
 			if (write_file_str("/sys/kernel/security/pressure/sfw_rules", cmd) < 0)
 				return 1;
@@ -194,11 +229,11 @@ int main(int argc, char **argv)
 		if (argc >= 10) {
 			if (strchr(argv[4], ':') != NULL) {
 				snprintf(cmd, sizeof(cmd), "inet6 %s %d %s %s %s %s %s %s %s\n",
-					 argv[1], parse_dir(argv[2]), argv[3], argv[4],
+					 argv[1], dir, argv[3], argv[4],
 					 argv[5], argv[6], argv[7], argv[8], argv[9]);
 			} else {
 				snprintf(cmd, sizeof(cmd), "%s %d %s %s %s %s %s %s %s\n",
-					 argv[1], parse_dir(argv[2]), argv[3], argv[4],
+					 argv[1], dir, argv[3], argv[4],
 					 argv[5], argv[6], argv[7], argv[8], argv[9]);
 			}
 			if (write_file_str("/sys/kernel/security/pressure/sfw_rules", cmd) < 0)

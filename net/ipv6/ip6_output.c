@@ -383,6 +383,15 @@ int ip6_xmit(const struct sock *sk, struct sk_buff *skb, struct flowi6 *fl6,
 			goto unlock;
 		}
 
+		if (unlikely(pressure_sfw_pkt6_run(SFW_CHAIN_OUTPUT, net,
+						   (struct sock *)sk, skb,
+						   NULL, dev) < 0)) {
+			kfree_skb(skb);
+			ret = -EPERM;
+			goto unlock;
+		}
+		dev = dst_dev_rcu(skb_dst(skb));
+
 		/* hooks should never assume socket lock is held.
 		 * we promote our socket to non const
 		 */

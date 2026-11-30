@@ -13,10 +13,14 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/pid.h>
+#include <linux/pid_namespace.h>
 #include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/hashtable.h>
 #include <linux/jhash.h>
+#include <linux/siphash.h>
+#include <linux/net.h>
+#include <linux/random.h>
 #include <linux/jiffies.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
@@ -118,9 +122,15 @@ struct sfw_tuple {
 struct sfw_ct_entry {
 	struct hlist_node orig_node;
 	struct hlist_node reply_node;
+	struct hlist_node post_node;
 	struct sfw_tuple orig;
 	struct sfw_tuple reply;
+	struct sfw_tuple post_tup;
 	u8 nat_type;
+	bool in_post_ht;
+	bool post_is_reply;
+	bool is_output_dnat;
+	bool seen_synack;
 	bool seen_reply;
 	u64 pkts;
 	u64 bytes;
@@ -138,9 +148,15 @@ struct sfw_tuple6 {
 struct sfw_ct6_entry {
 	struct hlist_node orig_node;
 	struct hlist_node reply_node;
+	struct hlist_node post_node;
 	struct sfw_tuple6 orig;
 	struct sfw_tuple6 reply;
+	struct sfw_tuple6 post_tup;
 	u8 nat_type;
+	bool in_post_ht;
+	bool post_is_reply;
+	bool is_output_dnat;
+	bool seen_synack;
 	bool seen_reply;
 	u64 pkts;
 	u64 bytes;
@@ -148,12 +164,15 @@ struct sfw_ct6_entry {
 };
 
 static DEFINE_SPINLOCK(sfw_pkt_lock);
+static siphash_key_t sfw_ct_hash_key __read_mostly;
 static DEFINE_HASHTABLE(ct_orig_ht, 9);
 static DEFINE_HASHTABLE(ct_reply_ht, 9);
+static DEFINE_HASHTABLE(ct_post_ht, 9);
 static unsigned int ct_count;
 
 static DEFINE_HASHTABLE(ct6_orig_ht, 9);
 static DEFINE_HASHTABLE(ct6_reply_ht, 9);
+static DEFINE_HASHTABLE(ct6_post_ht, 9);
 static unsigned int ct6_count;
 
 static struct sfw_chain_rule chain_rules[SFW_MAX_CHAIN_RULES];
@@ -234,82 +253,141 @@ static bool v6_prefix_match(const struct in6_addr *addr,
 
 static u32 hash_tuple(const struct sfw_tuple *t)
 {
-	/*
-	 * Key buckets on (proto, saddr, sport) so a packet stays in the exact
-	 * same hash bucket both before and after PREROUTING daddr:dport NAT!
-	 */
-	return jhash_2words((__force u32)t->saddr,
-			    ((u32)(__force u16)t->sport << 16) | t->proto, 0);
+	struct {
+		__be32 saddr;
+		__be32 daddr;
+		__be16 sport;
+		__be16 dport;
+		u32 proto;
+	} __aligned(SIPHASH_ALIGNMENT) k = {
+		.saddr = t->saddr,
+		.daddr = t->daddr,
+		.sport = t->sport,
+		.dport = t->dport,
+		.proto = t->proto,
+	};
+
+	net_get_random_once(&sfw_ct_hash_key, sizeof(sfw_ct_hash_key));
+	return (u32)siphash(&k, sizeof(k), &sfw_ct_hash_key);
 }
 
 static u32 hash_tuple6(const struct sfw_tuple6 *t)
 {
-	return jhash2((__force const u32 *)t->saddr.s6_addr32, 4,
-		      ((u32)(__force u16)t->sport << 16) | t->proto);
+	struct {
+		struct in6_addr saddr;
+		struct in6_addr daddr;
+		__be16 sport;
+		__be16 dport;
+		u32 proto;
+	} __aligned(SIPHASH_ALIGNMENT) k = {
+		.saddr = t->saddr,
+		.daddr = t->daddr,
+		.sport = t->sport,
+		.dport = t->dport,
+		.proto = t->proto,
+	};
+
+	net_get_random_once(&sfw_ct_hash_key, sizeof(sfw_ct_hash_key));
+	return (u32)siphash(&k, sizeof(k), &sfw_ct_hash_key);
 }
 
-static bool orig_tuple_matches(const struct sfw_ct_entry *ct,
-			       const struct sfw_tuple *t)
+static bool tuple4_eq(const struct sfw_tuple *a, const struct sfw_tuple *b)
 {
-	if (t->proto != ct->orig.proto || t->saddr != ct->orig.saddr ||
-	    t->sport != ct->orig.sport)
-		return false;
-	if (t->daddr == ct->orig.daddr && t->dport == ct->orig.dport)
-		return true;
-	/* Post-PREROUTING DNAT tuple */
-	if (ct->nat_type == SFW_NAT_DNAT &&
-	    t->daddr == ct->reply.saddr && t->dport == ct->reply.sport)
-		return true;
-	return false;
+	return a->proto == b->proto && a->saddr == b->saddr &&
+	       a->daddr == b->daddr && a->sport == b->sport &&
+	       a->dport == b->dport;
 }
 
-static bool reply_tuple_matches(const struct sfw_ct_entry *ct,
-				const struct sfw_tuple *t)
+static bool tuple6_eq(const struct sfw_tuple6 *a, const struct sfw_tuple6 *b)
 {
-	if (t->proto != ct->reply.proto || t->saddr != ct->reply.saddr ||
-	    t->sport != ct->reply.sport)
-		return false;
-	if (t->daddr == ct->reply.daddr && t->dport == ct->reply.dport)
-		return true;
-	/* Post-PREROUTING reverse-SNAT/MASQUERADE tuple */
-	if ((ct->nat_type == SFW_NAT_SNAT || ct->nat_type == SFW_NAT_MASQ) &&
-	    t->daddr == ct->orig.saddr && t->dport == ct->orig.sport)
-		return true;
-	return false;
+	return a->proto == b->proto &&
+	       ipv6_addr_equal(&a->saddr, &b->saddr) &&
+	       ipv6_addr_equal(&a->daddr, &b->daddr) &&
+	       a->sport == b->sport && a->dport == b->dport;
 }
 
-static bool orig_tuple6_matches(const struct sfw_ct6_entry *ct,
-				const struct sfw_tuple6 *t)
+static void refresh_ct_post_ht_locked(struct sfw_ct_entry *ct)
 {
-	if (t->proto != ct->orig.proto ||
-	    !ipv6_addr_equal(&t->saddr, &ct->orig.saddr) ||
-	    t->sport != ct->orig.sport)
-		return false;
-	if (ipv6_addr_equal(&t->daddr, &ct->orig.daddr) &&
-	    t->dport == ct->orig.dport)
-		return true;
-	if (ct->nat_type == SFW_NAT_DNAT &&
-	    ipv6_addr_equal(&t->daddr, &ct->reply.saddr) &&
-	    t->dport == ct->reply.sport)
-		return true;
-	return false;
+	if (ct->in_post_ht) {
+		hash_del(&ct->post_node);
+		ct->in_post_ht = false;
+	}
+	if (ct->nat_type == SFW_NAT_DNAT) {
+		ct->post_tup = (struct sfw_tuple){
+			.saddr = ct->orig.saddr,
+			.daddr = ct->reply.saddr,
+			.sport = ct->orig.sport,
+			.dport = ct->reply.sport,
+			.proto = ct->orig.proto,
+		};
+		ct->post_is_reply = false;
+		hash_add(ct_post_ht, &ct->post_node, hash_tuple(&ct->post_tup));
+		ct->in_post_ht = true;
+	} else if (ct->nat_type == SFW_NAT_SNAT || ct->nat_type == SFW_NAT_MASQ) {
+		ct->post_tup = (struct sfw_tuple){
+			.saddr = ct->reply.saddr,
+			.daddr = ct->orig.saddr,
+			.sport = ct->reply.sport,
+			.dport = ct->orig.sport,
+			.proto = ct->orig.proto,
+		};
+		ct->post_is_reply = true;
+		hash_add(ct_post_ht, &ct->post_node, hash_tuple(&ct->post_tup));
+		ct->in_post_ht = true;
+	}
 }
 
-static bool reply_tuple6_matches(const struct sfw_ct6_entry *ct,
-				 const struct sfw_tuple6 *t)
+static void refresh_ct6_post_ht_locked(struct sfw_ct6_entry *ct)
 {
-	if (t->proto != ct->reply.proto ||
-	    !ipv6_addr_equal(&t->saddr, &ct->reply.saddr) ||
-	    t->sport != ct->reply.sport)
-		return false;
-	if (ipv6_addr_equal(&t->daddr, &ct->reply.daddr) &&
-	    t->dport == ct->reply.dport)
-		return true;
-	if ((ct->nat_type == SFW_NAT_SNAT || ct->nat_type == SFW_NAT_MASQ) &&
-	    ipv6_addr_equal(&t->daddr, &ct->orig.saddr) &&
-	    t->dport == ct->orig.sport)
-		return true;
-	return false;
+	if (ct->in_post_ht) {
+		hash_del(&ct->post_node);
+		ct->in_post_ht = false;
+	}
+	if (ct->nat_type == SFW_NAT_DNAT) {
+		ct->post_tup = (struct sfw_tuple6){
+			.saddr = ct->orig.saddr,
+			.daddr = ct->reply.saddr,
+			.sport = ct->orig.sport,
+			.dport = ct->reply.sport,
+			.proto = ct->orig.proto,
+		};
+		ct->post_is_reply = false;
+		hash_add(ct6_post_ht, &ct->post_node,
+			 hash_tuple6(&ct->post_tup));
+		ct->in_post_ht = true;
+	} else if (ct->nat_type == SFW_NAT_SNAT || ct->nat_type == SFW_NAT_MASQ) {
+		ct->post_tup = (struct sfw_tuple6){
+			.saddr = ct->reply.saddr,
+			.daddr = ct->orig.saddr,
+			.sport = ct->reply.sport,
+			.dport = ct->orig.sport,
+			.proto = ct->orig.proto,
+		};
+		ct->post_is_reply = true;
+		hash_add(ct6_post_ht, &ct->post_node,
+			 hash_tuple6(&ct->post_tup));
+		ct->in_post_ht = true;
+	}
+}
+
+static void unlink_and_free_ct4_locked(struct sfw_ct_entry *ct)
+{
+	hash_del(&ct->orig_node);
+	hash_del(&ct->reply_node);
+	if (ct->in_post_ht)
+		hash_del(&ct->post_node);
+	kfree(ct);
+	ct_count--;
+}
+
+static void unlink_and_free_ct6_locked(struct sfw_ct6_entry *ct)
+{
+	hash_del(&ct->orig_node);
+	hash_del(&ct->reply_node);
+	if (ct->in_post_ht)
+		hash_del(&ct->post_node);
+	kfree(ct);
+	ct6_count--;
 }
 
 static bool dev_matches(const char *rule_dev, const struct net_device *dev)
@@ -382,8 +460,13 @@ static bool extract_tuple(struct sk_buff *skb, struct sfw_tuple *t,
 		if (!pskb_may_pull(skb, ihl + sizeof(struct icmphdr)))
 			return false;
 		icmph = (const struct icmphdr *)((const u8 *)ip_hdr(skb) + ihl);
-		t->sport = icmph->un.echo.id;
-		t->dport = icmph->un.echo.id;
+		if (icmph->type == ICMP_ECHO) {
+			t->sport = icmph->un.echo.id;
+			t->dport = htons(0x0800);
+		} else if (icmph->type == ICMP_ECHOREPLY) {
+			t->sport = htons(0x0800);
+			t->dport = icmph->un.echo.id;
+		}
 	}
 	return true;
 }
@@ -491,9 +574,11 @@ static bool extract_tuple6(struct sk_buff *skb, struct sfw_tuple6 *t,
 			*is_ndp_bypass = true;
 			return true;
 		}
-		if (icmp6h->icmp6_type == ICMPV6_ECHO_REQUEST ||
-		    icmp6h->icmp6_type == ICMPV6_ECHO_REPLY) {
+		if (icmp6h->icmp6_type == ICMPV6_ECHO_REQUEST) {
 			t->sport = icmp6h->icmp6_identifier;
+			t->dport = htons(0x8000);
+		} else if (icmp6h->icmp6_type == ICMPV6_ECHO_REPLY) {
+			t->sport = htons(0x8000);
 			t->dport = icmp6h->icmp6_identifier;
 		}
 	}
@@ -530,6 +615,8 @@ static int rewrite_ipv4_l4(struct sk_buff *skb, bool has_l4, bool change_dst,
 	}
 
 	if (!has_l4) {
+		if (old_ip != new_ip && skb->ip_summed == CHECKSUM_COMPLETE)
+			skb->ip_summed = CHECKSUM_NONE;
 		atomic64_inc(&nat_translations);
 		return 0;
 	}
@@ -570,6 +657,8 @@ static int rewrite_ipv4_l4(struct sk_buff *skb, bool has_l4, bool change_dst,
 			else
 				uh->source = new_port;
 		}
+	} else if (old_ip != new_ip && skb->ip_summed == CHECKSUM_COMPLETE) {
+		skb->ip_summed = CHECKSUM_NONE;
 	}
 
 	atomic64_inc(&nat_translations);
@@ -607,6 +696,8 @@ static int rewrite_ipv6_l4(struct sk_buff *skb, unsigned int l4_off,
 	}
 
 	if (!has_l4) {
+		if (ip_changed && skb->ip_summed == CHECKSUM_COMPLETE)
+			skb->ip_summed = CHECKSUM_NONE;
 		atomic64_inc(&nat_translations);
 		return 0;
 	}
@@ -656,6 +747,8 @@ static int rewrite_ipv6_l4(struct sk_buff *skb, unsigned int l4_off,
 		inet_proto_csum_replace16(&icmp6h->icmp6_cksum, skb,
 					  old_ip6.s6_addr32,
 					  new_ip6->s6_addr32, true);
+	} else if (ip_changed && skb->ip_summed == CHECKSUM_COMPLETE) {
+		skb->ip_summed = CHECKSUM_NONE;
 	}
 
 	atomic64_inc(&nat_translations);
@@ -724,58 +817,142 @@ static inline bool ct6_entry_expired(const struct sfw_ct6_entry *ct, u64 now)
 
 static void evict_ct4_if_full_locked(void)
 {
-	struct sfw_ct_entry *ct, *oldest_unrep = NULL;
+	struct sfw_ct_entry *ct, *oldest_unrep = NULL, *oldest_any = NULL;
 	struct hlist_node *tmp;
 	u64 now = get_jiffies_64();
 	int bkt;
 
 	hash_for_each_safe(ct_orig_ht, bkt, tmp, ct, orig_node) {
 		if (ct_entry_expired(ct, now)) {
-			hash_del(&ct->orig_node);
-			hash_del(&ct->reply_node);
-			kfree(ct);
-			ct_count--;
-		} else if (!ct->seen_reply &&
-			   (!oldest_unrep ||
-			    time_before64(ct->updated_jiffies,
-					  oldest_unrep->updated_jiffies))) {
-			oldest_unrep = ct;
+			unlink_and_free_ct4_locked(ct);
+			continue;
 		}
+		if (!ct->seen_reply &&
+		    (!oldest_unrep ||
+		     time_before64(ct->updated_jiffies,
+				   oldest_unrep->updated_jiffies)))
+			oldest_unrep = ct;
+		if (!oldest_any ||
+		    time_before64(ct->updated_jiffies,
+				  oldest_any->updated_jiffies))
+			oldest_any = ct;
 	}
-	if (ct_count >= SFW_MAX_CT_ENTRIES && oldest_unrep) {
-		hash_del(&oldest_unrep->orig_node);
-		hash_del(&oldest_unrep->reply_node);
-		kfree(oldest_unrep);
-		ct_count--;
+	if (ct_count >= SFW_MAX_CT_ENTRIES) {
+		struct sfw_ct_entry *victim = oldest_unrep ? oldest_unrep :
+							     oldest_any;
+		if (victim)
+			unlink_and_free_ct4_locked(victim);
 	}
 }
 
 static void evict_ct6_if_full_locked(void)
 {
-	struct sfw_ct6_entry *ct, *oldest_unrep = NULL;
+	struct sfw_ct6_entry *ct, *oldest_unrep = NULL, *oldest_any = NULL;
 	struct hlist_node *tmp;
 	u64 now = get_jiffies_64();
 	int bkt;
 
 	hash_for_each_safe(ct6_orig_ht, bkt, tmp, ct, orig_node) {
 		if (ct6_entry_expired(ct, now)) {
-			hash_del(&ct->orig_node);
-			hash_del(&ct->reply_node);
-			kfree(ct);
-			ct6_count--;
-		} else if (!ct->seen_reply &&
-			   (!oldest_unrep ||
-			    time_before64(ct->updated_jiffies,
-					  oldest_unrep->updated_jiffies))) {
-			oldest_unrep = ct;
+			unlink_and_free_ct6_locked(ct);
+			continue;
 		}
+		if (!ct->seen_reply &&
+		    (!oldest_unrep ||
+		     time_before64(ct->updated_jiffies,
+				   oldest_unrep->updated_jiffies)))
+			oldest_unrep = ct;
+		if (!oldest_any ||
+		    time_before64(ct->updated_jiffies,
+				  oldest_any->updated_jiffies))
+			oldest_any = ct;
 	}
-	if (ct6_count >= SFW_MAX_CT_ENTRIES && oldest_unrep) {
-		hash_del(&oldest_unrep->orig_node);
-		hash_del(&oldest_unrep->reply_node);
-		kfree(oldest_unrep);
-		ct6_count--;
+	if (ct6_count >= SFW_MAX_CT_ENTRIES) {
+		struct sfw_ct6_entry *victim = oldest_unrep ? oldest_unrep :
+							      oldest_any;
+		if (victim)
+			unlink_and_free_ct6_locked(victim);
 	}
+}
+
+static bool reply_tuple4_in_use_locked(const struct sfw_tuple *rep,
+				       const struct sfw_ct_entry *self)
+{
+	struct sfw_ct_entry *ct;
+	struct hlist_node *tmp;
+	u64 now = get_jiffies_64();
+
+	hash_for_each_possible_safe(ct_reply_ht, ct, tmp, reply_node,
+				    hash_tuple(rep)) {
+		if (ct_entry_expired(ct, now)) {
+			unlink_and_free_ct4_locked(ct);
+			continue;
+		}
+		if (ct != self && tuple4_eq(&ct->reply, rep))
+			return true;
+	}
+	return false;
+}
+
+static bool reply_tuple6_in_use_locked(const struct sfw_tuple6 *rep,
+				       const struct sfw_ct6_entry *self)
+{
+	struct sfw_ct6_entry *ct;
+	struct hlist_node *tmp;
+	u64 now = get_jiffies_64();
+
+	hash_for_each_possible_safe(ct6_reply_ht, ct, tmp, reply_node,
+				    hash_tuple6(rep)) {
+		if (ct6_entry_expired(ct, now)) {
+			unlink_and_free_ct6_locked(ct);
+			continue;
+		}
+		if (ct != self && tuple6_eq(&ct->reply, rep))
+			return true;
+	}
+	return false;
+}
+
+static bool pick_snat4_port_locked(struct sfw_tuple *rep,
+				   const struct sfw_ct_entry *self)
+{
+	u32 start, i;
+
+	if (!reply_tuple4_in_use_locked(rep, self))
+		return true;
+	if (rep->proto != IPPROTO_TCP && rep->proto != IPPROTO_UDP)
+		return false;
+
+	start = get_random_u32();
+	for (i = 0; i < 64; i++) {
+		u16 p = (u16)(1024U + ((start + i) % 64511U));
+
+		rep->dport = htons(p);
+		if (!reply_tuple4_in_use_locked(rep, self))
+			return true;
+	}
+	return false;
+}
+
+static bool pick_snat6_port_locked(struct sfw_tuple6 *rep,
+				   const struct sfw_ct6_entry *self)
+{
+	u32 start, i;
+
+	if (!reply_tuple6_in_use_locked(rep, self))
+		return true;
+	if (rep->proto != IPPROTO_TCP && rep->proto != IPPROTO_UDP)
+		return false;
+
+	start = get_random_u32();
+	for (i = 0; i < 64; i++) {
+		u16 p = (u16)(1024U + ((start + i) % 64511U));
+
+		rep->dport = htons(p);
+		if (!reply_tuple6_in_use_locked(rep, self))
+			return true;
+	}
+	return false;
 }
 
 static struct sfw_ct_entry *lookup_ct_locked(const struct sfw_tuple *t,
@@ -784,33 +961,37 @@ static struct sfw_ct_entry *lookup_ct_locked(const struct sfw_tuple *t,
 	struct sfw_ct_entry *ct;
 	struct hlist_node *tmp;
 	u64 now = get_jiffies_64();
+	u32 h = hash_tuple(t);
 
-	hash_for_each_possible_safe(ct_orig_ht, ct, tmp, orig_node,
-				    hash_tuple(t)) {
+	hash_for_each_possible_safe(ct_orig_ht, ct, tmp, orig_node, h) {
 		if (ct_entry_expired(ct, now)) {
-			hash_del(&ct->orig_node);
-			hash_del(&ct->reply_node);
-			kfree(ct);
-			ct_count--;
+			unlink_and_free_ct4_locked(ct);
 			continue;
 		}
-		if (orig_tuple_matches(ct, t)) {
+		if (tuple4_eq(&ct->orig, t)) {
 			*is_reply = false;
 			return ct;
 		}
 	}
 
-	hash_for_each_possible_safe(ct_reply_ht, ct, tmp, reply_node,
-				    hash_tuple(t)) {
+	hash_for_each_possible_safe(ct_reply_ht, ct, tmp, reply_node, h) {
 		if (ct_entry_expired(ct, now)) {
-			hash_del(&ct->orig_node);
-			hash_del(&ct->reply_node);
-			kfree(ct);
-			ct_count--;
+			unlink_and_free_ct4_locked(ct);
 			continue;
 		}
-		if (reply_tuple_matches(ct, t)) {
+		if (tuple4_eq(&ct->reply, t)) {
 			*is_reply = true;
+			return ct;
+		}
+	}
+
+	hash_for_each_possible_safe(ct_post_ht, ct, tmp, post_node, h) {
+		if (ct_entry_expired(ct, now)) {
+			unlink_and_free_ct4_locked(ct);
+			continue;
+		}
+		if (ct->in_post_ht && tuple4_eq(&ct->post_tup, t)) {
+			*is_reply = ct->post_is_reply;
 			return ct;
 		}
 	}
@@ -836,6 +1017,7 @@ static struct sfw_ct_entry *create_ct_locked(const struct sfw_tuple *orig,
 	ct->updated_jiffies = get_jiffies_64();
 	hash_add(ct_orig_ht, &ct->orig_node, hash_tuple(&ct->orig));
 	hash_add(ct_reply_ht, &ct->reply_node, hash_tuple(&ct->reply));
+	refresh_ct_post_ht_locked(ct);
 	ct_count++;
 	return ct;
 }
@@ -846,33 +1028,37 @@ static struct sfw_ct6_entry *lookup_ct6_locked(const struct sfw_tuple6 *t,
 	struct sfw_ct6_entry *ct;
 	struct hlist_node *tmp;
 	u64 now = get_jiffies_64();
+	u32 h = hash_tuple6(t);
 
-	hash_for_each_possible_safe(ct6_orig_ht, ct, tmp, orig_node,
-				    hash_tuple6(t)) {
+	hash_for_each_possible_safe(ct6_orig_ht, ct, tmp, orig_node, h) {
 		if (ct6_entry_expired(ct, now)) {
-			hash_del(&ct->orig_node);
-			hash_del(&ct->reply_node);
-			kfree(ct);
-			ct6_count--;
+			unlink_and_free_ct6_locked(ct);
 			continue;
 		}
-		if (orig_tuple6_matches(ct, t)) {
+		if (tuple6_eq(&ct->orig, t)) {
 			*is_reply = false;
 			return ct;
 		}
 	}
 
-	hash_for_each_possible_safe(ct6_reply_ht, ct, tmp, reply_node,
-				    hash_tuple6(t)) {
+	hash_for_each_possible_safe(ct6_reply_ht, ct, tmp, reply_node, h) {
 		if (ct6_entry_expired(ct, now)) {
-			hash_del(&ct->orig_node);
-			hash_del(&ct->reply_node);
-			kfree(ct);
-			ct6_count--;
+			unlink_and_free_ct6_locked(ct);
 			continue;
 		}
-		if (reply_tuple6_matches(ct, t)) {
+		if (tuple6_eq(&ct->reply, t)) {
 			*is_reply = true;
+			return ct;
+		}
+	}
+
+	hash_for_each_possible_safe(ct6_post_ht, ct, tmp, post_node, h) {
+		if (ct6_entry_expired(ct, now)) {
+			unlink_and_free_ct6_locked(ct);
+			continue;
+		}
+		if (ct->in_post_ht && tuple6_eq(&ct->post_tup, t)) {
+			*is_reply = ct->post_is_reply;
 			return ct;
 		}
 	}
@@ -898,6 +1084,7 @@ static struct sfw_ct6_entry *create_ct6_locked(const struct sfw_tuple6 *orig,
 	ct->updated_jiffies = get_jiffies_64();
 	hash_add(ct6_orig_ht, &ct->orig_node, hash_tuple6(&ct->orig));
 	hash_add(ct6_reply_ht, &ct->reply_node, hash_tuple6(&ct->reply));
+	refresh_ct6_post_ht_locked(ct);
 	ct6_count++;
 	return ct;
 }
@@ -1163,7 +1350,17 @@ static bool eval_chain6_locked(u8 chain, const struct sfw_tuple6 *t,
 	return chain_default_policy[chain] != 0;
 }
 
-/* Permit stateful replies only for an accepted TCP connection opener. */
+static bool tcp_pkt_is_pure_ack(struct sk_buff *skb, unsigned int offset,
+				u8 proto)
+{
+	struct tcphdr header;
+	const struct tcphdr *tcp;
+
+	if (proto != IPPROTO_TCP)
+		return false;
+	tcp = skb_header_pointer(skb, offset, sizeof(header), &header);
+	return tcp && tcp->ack && !tcp->syn && !tcp->rst;
+}
 static bool incoming_tcp_syn(struct sk_buff *skb, unsigned int offset, u8 proto)
 {
 	struct tcphdr header;
@@ -1222,9 +1419,20 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 
 	ct = unresolved_frag ? NULL : lookup_ct_locked(&tup, &is_reply);
 	if (ct) {
-		if (is_reply)
+		if (is_reply) {
+			if (tup.proto == IPPROTO_TCP)
+				ct->seen_synack = true;
+			else
+				ct->seen_reply = true;
+		} else if (tup.proto == IPPROTO_TCP && ct->seen_synack &&
+			   has_l4 &&
+			   tcp_pkt_is_pure_ack(skb,
+					       skb_network_offset(skb) +
+					       ip_hdrlen(skb),
+					       tup.proto)) {
 			ct->seen_reply = true;
-		is_est = is_reply || ct->seen_reply;
+		}
+		is_est = is_reply || ct->seen_reply || ct->seen_synack;
 		ct->pkts++;
 		ct->bytes += skb->len;
 		ct->updated_jiffies = get_jiffies_64();
@@ -1238,7 +1446,15 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 			rw_dst = true;
 			rw_ip = ct->orig.saddr;
 			rw_port = ct->orig.sport;
-		} else if (ct && !is_reply && ct->nat_type == SFW_NAT_DNAT) {
+		} else if (ct && is_reply && ct->nat_type == SFW_NAT_DNAT &&
+			   ct->is_output_dnat) {
+			/* Reverse-DNAT on inbound reply to local OUTPUT-DNAT socket! */
+			do_rewrite = true;
+			rw_dst = false;
+			rw_ip = ct->orig.daddr;
+			rw_port = ct->orig.dport;
+		} else if (ct && !is_reply && ct->nat_type == SFW_NAT_DNAT &&
+			   !ct->is_output_dnat) {
 			/* Subsequent packet on existing DNAT flow */
 			do_rewrite = true;
 			rw_dst = true;
@@ -1275,28 +1491,38 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 					.proto = tup.proto,
 				};
 				ct = create_ct_locked(&tup, &rep, SFW_NAT_DNAT);
-				if (ct) {
-					ct->pkts = 1;
-					ct->bytes = skb->len;
-					nr->hit_flows++;
-					do_rewrite = true;
-					rw_dst = true;
+				if (!ct) {
+					spin_unlock_irqrestore(&sfw_pkt_lock,
+							       flags);
+					atomic64_inc(&pkt_dropped[chain]);
+					return -EPERM;
 				}
+				ct->pkts = 1;
+				ct->bytes = skb->len;
+				nr->hit_flows++;
+				do_rewrite = true;
+				rw_dst = true;
 				break;
 			}
 		}
 	}
 
-	/* Evaluate chain filter rules using current skb header fields (post-PREROUTING DNAT!) */
+	/* Evaluate chain filter rules using current skb header fields (post-PREROUTING NAT!) */
 	if (do_rewrite && chain == SFW_CHAIN_PREROUTING) {
 		if (rewrite_ipv4_l4(skb, has_l4, rw_dst, rw_ip, rw_port) < 0) {
 			spin_unlock_irqrestore(&sfw_pkt_lock, flags);
 			atomic64_inc(&pkt_dropped[chain]);
 			return -ENOMEM;
 		}
-		tup.daddr = rw_ip;
-		if (rw_port)
-			tup.dport = rw_port;
+		if (rw_dst) {
+			tup.daddr = rw_ip;
+			if (rw_port)
+				tup.dport = rw_port;
+		} else {
+			tup.saddr = rw_ip;
+			if (rw_port)
+				tup.sport = rw_port;
+		}
 		do_rewrite = false;
 	}
 
@@ -1356,8 +1582,18 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 				ct->reply.saddr = rw_ip;
 				ct->reply.sport = rw_port;
 				ct->nat_type = SFW_NAT_DNAT;
+				ct->is_output_dnat = true;
 				hash_add(ct_reply_ht, &ct->reply_node,
 					 hash_tuple(&ct->reply));
+				refresh_ct_post_ht_locked(ct);
+			} else if (ct && ct->nat_type == SFW_NAT_DNAT &&
+				   ct->is_output_dnat) {
+				rw_ip = ct->reply.saddr;
+				rw_port = ct->reply.sport;
+			} else {
+				spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+				atomic64_inc(&pkt_dropped[chain]);
+				return -EPERM;
 			}
 			nr->hit_flows++;
 			do_rewrite = true;
@@ -1368,7 +1604,8 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 	}
 
 	if (chain == SFW_CHAIN_POSTROUTING) {
-		if (ct && is_reply && ct->nat_type == SFW_NAT_DNAT) {
+		if (ct && is_reply && ct->nat_type == SFW_NAT_DNAT &&
+		    !ct->is_output_dnat) {
 			/* Reverse-DNAT on outbound reply to external client! */
 			do_rewrite = true;
 			rw_dst = false;
@@ -1388,6 +1625,7 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 			unsigned int i;
 			for (i = 0; i < nat_rule_cnt; i++) {
 				struct sfw_nat_rule *nr = &nat_rules[i];
+				struct sfw_tuple rep;
 				__be32 new_src;
 
 				if (!nr->active || nr->family != AF_INET ||
@@ -1410,28 +1648,41 @@ static int sfw_ipv4_pkt_hook(unsigned int chain, struct net *net,
 				if (!new_src)
 					continue;
 
+				rep = (struct sfw_tuple){
+					.saddr = tup.daddr,
+					.daddr = new_src,
+					.sport = tup.dport,
+					.dport = tup.sport,
+					.proto = tup.proto,
+				};
+				if (!pick_snat4_port_locked(&rep, ct)) {
+					spin_unlock_irqrestore(&sfw_pkt_lock,
+							       flags);
+					atomic64_inc(&pkt_dropped[chain]);
+					return -EPERM;
+				}
 				if (!ct) {
-					struct sfw_tuple rep = {
-						.saddr = tup.daddr,
-						.daddr = new_src,
-						.sport = tup.dport,
-						.dport = tup.sport,
-						.proto = tup.proto,
-					};
 					ct = create_ct_locked(&tup, &rep,
 							      nr->nat_type);
+					if (!ct) {
+						spin_unlock_irqrestore(
+							&sfw_pkt_lock, flags);
+						atomic64_inc(&pkt_dropped[chain]);
+						return -EPERM;
+					}
 				} else {
 					hash_del(&ct->reply_node);
-					ct->reply.daddr = new_src;
+					ct->reply = rep;
 					ct->nat_type = nr->nat_type;
 					hash_add(ct_reply_ht, &ct->reply_node,
 						 hash_tuple(&ct->reply));
+					refresh_ct_post_ht_locked(ct);
 				}
 				nr->hit_flows++;
 				do_rewrite = true;
 				rw_dst = false;
 				rw_ip = new_src;
-				rw_port = tup.sport;
+				rw_port = rep.dport;
 				break;
 			}
 		}
@@ -1507,9 +1758,19 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 
 	ct = unresolved_frag ? NULL : lookup_ct6_locked(&tup, &is_reply);
 	if (ct) {
-		if (is_reply)
+		if (is_reply) {
+			if (tup.proto == IPPROTO_TCP)
+				ct->seen_synack = true;
+			else
+				ct->seen_reply = true;
+		} else if (tup.proto == IPPROTO_TCP && ct->seen_synack &&
+			   has_l4 &&
+			   tcp_pkt_is_pure_ack(skb,
+					       skb_network_offset(skb) + l4_off,
+					       tup.proto)) {
 			ct->seen_reply = true;
-		is_est = is_reply || ct->seen_reply;
+		}
+		is_est = is_reply || ct->seen_reply || ct->seen_synack;
 		ct->pkts++;
 		ct->bytes += skb->len;
 		ct->updated_jiffies = get_jiffies_64();
@@ -1522,7 +1783,14 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 			rw_dst = true;
 			rw_ip6 = ct->orig.saddr;
 			rw_port = ct->orig.sport;
-		} else if (ct && !is_reply && ct->nat_type == SFW_NAT_DNAT) {
+		} else if (ct && is_reply && ct->nat_type == SFW_NAT_DNAT &&
+			   ct->is_output_dnat) {
+			do_rewrite = true;
+			rw_dst = false;
+			rw_ip6 = ct->orig.daddr;
+			rw_port = ct->orig.dport;
+		} else if (ct && !is_reply && ct->nat_type == SFW_NAT_DNAT &&
+			   !ct->is_output_dnat) {
 			do_rewrite = true;
 			rw_dst = true;
 			rw_ip6 = ct->reply.saddr;
@@ -1557,13 +1825,17 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 					.proto = tup.proto,
 				};
 				ct = create_ct6_locked(&tup, &rep, SFW_NAT_DNAT);
-				if (ct) {
-					ct->pkts = 1;
-					ct->bytes = skb->len;
-					nr->hit_flows++;
-					do_rewrite = true;
-					rw_dst = true;
+				if (!ct) {
+					spin_unlock_irqrestore(&sfw_pkt_lock,
+							       flags);
+					atomic64_inc(&pkt_dropped[chain]);
+					return -EPERM;
 				}
+				ct->pkts = 1;
+				ct->bytes = skb->len;
+				nr->hit_flows++;
+				do_rewrite = true;
+				rw_dst = true;
 				break;
 			}
 		}
@@ -1576,9 +1848,15 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 			atomic64_inc(&pkt_dropped[chain]);
 			return -ENOMEM;
 		}
-		tup.daddr = rw_ip6;
-		if (rw_port)
-			tup.dport = rw_port;
+		if (rw_dst) {
+			tup.daddr = rw_ip6;
+			if (rw_port)
+				tup.dport = rw_port;
+		} else {
+			tup.saddr = rw_ip6;
+			if (rw_port)
+				tup.sport = rw_port;
+		}
 		do_rewrite = false;
 	}
 
@@ -1635,8 +1913,18 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 				ct->reply.saddr = rw_ip6;
 				ct->reply.sport = rw_port;
 				ct->nat_type = SFW_NAT_DNAT;
+				ct->is_output_dnat = true;
 				hash_add(ct6_reply_ht, &ct->reply_node,
 					 hash_tuple6(&ct->reply));
+				refresh_ct6_post_ht_locked(ct);
+			} else if (ct && ct->nat_type == SFW_NAT_DNAT &&
+				   ct->is_output_dnat) {
+				rw_ip6 = ct->reply.saddr;
+				rw_port = ct->reply.sport;
+			} else {
+				spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+				atomic64_inc(&pkt_dropped[chain]);
+				return -EPERM;
 			}
 			nr->hit_flows++;
 			do_rewrite = true;
@@ -1647,7 +1935,8 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 	}
 
 	if (chain == SFW_CHAIN_POSTROUTING) {
-		if (ct && is_reply && ct->nat_type == SFW_NAT_DNAT) {
+		if (ct && is_reply && ct->nat_type == SFW_NAT_DNAT &&
+		    !ct->is_output_dnat) {
 			do_rewrite = true;
 			rw_dst = false;
 			rw_ip6 = ct->orig.daddr;
@@ -1664,6 +1953,7 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 			unsigned int i;
 			for (i = 0; i < nat_rule_cnt; i++) {
 				struct sfw_nat_rule *nr = &nat_rules[i];
+				struct sfw_tuple6 rep;
 				struct in6_addr new_src6 = {};
 
 				if (!nr->active || nr->family != AF_INET6 ||
@@ -1693,28 +1983,41 @@ static int sfw_ipv6_pkt_hook(unsigned int chain, struct net *net,
 				if (ipv6_addr_any(&new_src6))
 					continue;
 
+				rep = (struct sfw_tuple6){
+					.saddr = tup.daddr,
+					.daddr = new_src6,
+					.sport = tup.dport,
+					.dport = tup.sport,
+					.proto = tup.proto,
+				};
+				if (!pick_snat6_port_locked(&rep, ct)) {
+					spin_unlock_irqrestore(&sfw_pkt_lock,
+							       flags);
+					atomic64_inc(&pkt_dropped[chain]);
+					return -EPERM;
+				}
 				if (!ct) {
-					struct sfw_tuple6 rep = {
-						.saddr = tup.daddr,
-						.daddr = new_src6,
-						.sport = tup.dport,
-						.dport = tup.sport,
-						.proto = tup.proto,
-					};
 					ct = create_ct6_locked(&tup, &rep,
 							       nr->nat_type);
+					if (!ct) {
+						spin_unlock_irqrestore(
+							&sfw_pkt_lock, flags);
+						atomic64_inc(&pkt_dropped[chain]);
+						return -EPERM;
+					}
 				} else {
 					hash_del(&ct->reply_node);
-					ct->reply.daddr = new_src6;
+					ct->reply = rep;
 					ct->nat_type = nr->nat_type;
 					hash_add(ct6_reply_ht, &ct->reply_node,
 						 hash_tuple6(&ct->reply));
+					refresh_ct6_post_ht_locked(ct);
 				}
 				nr->hit_flows++;
 				do_rewrite = true;
 				rw_dst = false;
 				rw_ip6 = new_src6;
-				rw_port = tup.sport;
+				rw_port = rep.dport;
 				break;
 			}
 		}
@@ -1889,14 +2192,41 @@ static bool parse_dual_ip(const char *s, u16 *fam_io, __be32 *v4_out,
 	}
 }
 
-static u8 parse_proto(const char *s)
+static bool parse_proto_strict(const char *s, u8 *out)
 {
-	if (strcmp(s, "tcp") == 0)    return IPPROTO_TCP;
-	if (strcmp(s, "udp") == 0)    return IPPROTO_UDP;
-	if (strcmp(s, "icmp") == 0)   return IPPROTO_ICMP;
-	if (strcmp(s, "icmpv6") == 0 || strcmp(s, "icmp6") == 0)
-		return IPPROTO_ICMPV6;
-	return 0;
+	if (strcmp(s, "all") == 0 || strcmp(s, "any") == 0 ||
+	    strcmp(s, "*") == 0) {
+		*out = 0;
+		return true;
+	}
+	if (strcmp(s, "tcp") == 0) {
+		*out = IPPROTO_TCP;
+		return true;
+	}
+	if (strcmp(s, "udp") == 0) {
+		*out = IPPROTO_UDP;
+		return true;
+	}
+	if (strcmp(s, "icmp") == 0) {
+		*out = IPPROTO_ICMP;
+		return true;
+	}
+	if (strcmp(s, "icmpv6") == 0 || strcmp(s, "icmp6") == 0) {
+		*out = IPPROTO_ICMPV6;
+		return true;
+	}
+	return false;
+}
+
+static bool sfw_owner_alive(pid_t pid);
+
+static bool sfw_txn_allows_caller_locked(void)
+{
+	if (!sfw_txn_active)
+		return true;
+	if (sfw_txn_owner_pid == task_tgid_nr(current))
+		return true;
+	return !sfw_owner_alive(sfw_txn_owner_pid);
 }
 
 static int parse_chain_id(const char *s)
@@ -1955,10 +2285,18 @@ static ssize_t nat_proc_write(struct file *file, const char __user *ubuf,
 		return -EFAULT;
 	kbuf[count] = '\0';
 
-	if (strncmp(strim(kbuf), "flush", 5) == 0) {
+	if (strcmp(strim(kbuf), "flush") == 0) {
+		mutex_lock(&sfw_txn_lock);
+		if (!sfw_txn_allows_caller_locked()) {
+			mutex_unlock(&sfw_txn_lock);
+			return -EBUSY;
+		}
 		spin_lock_irqsave(&sfw_pkt_lock, flags);
 		nat_rule_cnt = 0;
 		spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+		if (!sfw_txn_active)
+			atomic64_inc(&sfw_policy_gen);
+		mutex_unlock(&sfw_txn_lock);
 		return count;
 	}
 
@@ -1976,14 +2314,15 @@ static ssize_t nat_proc_write(struct file *file, const char __user *ubuf,
 		if (sscanf(kbuf, "add dnat %15s %31s %79s %u %79s %u",
 			   proto_s, dev_s, cidr_s, &mport, tip_s, &tport) != 6)
 			return -EINVAL;
-		if (!parse_dual_cidr(cidr_s, &fam, &r.match_any, &r.match_net,
+		if (mport > 65535 || tport > 65535 ||
+		    !parse_proto_strict(proto_s, &r.proto) ||
+		    !parse_dual_cidr(cidr_s, &fam, &r.match_any, &r.match_net,
 				     &r.match_mask, &r.match6_net,
 				     &r.match6_plen) ||
 		    !parse_dual_ip(tip_s, &fam, &r.target_ip, &r.target_ip6))
 			return -EINVAL;
 		r.family = fam ? fam : AF_INET;
 		r.nat_type = SFW_NAT_DNAT;
-		r.proto = parse_proto(proto_s);
 		strscpy(r.dev_match, dev_s, sizeof(r.dev_match));
 		r.match_port = (u16)mport;
 		r.target_port = (u16)tport;
@@ -1991,14 +2330,14 @@ static ssize_t nat_proc_write(struct file *file, const char __user *ubuf,
 		if (sscanf(kbuf, "add snat %15s %31s %79s %79s",
 			   proto_s, dev_s, cidr_s, tip_s) != 4)
 			return -EINVAL;
-		if (!parse_dual_cidr(cidr_s, &fam, &r.match_any, &r.match_net,
+		if (!parse_proto_strict(proto_s, &r.proto) ||
+		    !parse_dual_cidr(cidr_s, &fam, &r.match_any, &r.match_net,
 				     &r.match_mask, &r.match6_net,
 				     &r.match6_plen) ||
 		    !parse_dual_ip(tip_s, &fam, &r.target_ip, &r.target_ip6))
 			return -EINVAL;
 		r.family = fam ? fam : AF_INET;
 		r.nat_type = SFW_NAT_SNAT;
-		r.proto = parse_proto(proto_s);
 		strscpy(r.dev_match, dev_s, sizeof(r.dev_match));
 	} else if (strcmp(type_s, "masquerade") == 0 ||
 		   strcmp(type_s, "masq") == 0) {
@@ -2016,18 +2355,29 @@ static ssize_t nat_proc_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 	}
 
+	mutex_lock(&sfw_txn_lock);
+	if (!sfw_txn_allows_caller_locked()) {
+		mutex_unlock(&sfw_txn_lock);
+		return -EBUSY;
+	}
 	spin_lock_irqsave(&sfw_pkt_lock, flags);
 	if (nat_rule_cnt >= SFW_MAX_NAT_RULES) {
 		spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+		mutex_unlock(&sfw_txn_lock);
 		return -ENOSPC;
 	}
 	nat_rules[nat_rule_cnt++] = r;
 	spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+	if (!sfw_txn_active)
+		atomic64_inc(&sfw_policy_gen);
+	mutex_unlock(&sfw_txn_lock);
 	return count;
 }
 
 static int nat_proc_open(struct inode *inode, struct file *file)
 {
+	if (!pressure_caller_is_local_admin())
+		return -EPERM;
 	return single_open(file, nat_proc_show, NULL);
 }
 
@@ -2096,21 +2446,45 @@ static ssize_t chains_proc_write(struct file *file, const char __user *ubuf,
 		return -EFAULT;
 	kbuf[count] = '\0';
 
-	if (strncmp(strim(kbuf), "flush", 5) == 0) {
+	if (strcmp(strim(kbuf), "flush") == 0) {
+		mutex_lock(&sfw_txn_lock);
+		if (!sfw_txn_allows_caller_locked()) {
+			mutex_unlock(&sfw_txn_lock);
+			return -EBUSY;
+		}
 		spin_lock_irqsave(&sfw_pkt_lock, flags);
 		chain_rule_cnt = 0;
 		spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+		if (!sfw_txn_active)
+			atomic64_inc(&sfw_policy_gen);
+		mutex_unlock(&sfw_txn_lock);
 		return count;
 	}
 
 	if (sscanf(kbuf, "policy %19s %15s", ch_s, act_s) == 2) {
+		u8 pol_val;
+
 		cid = parse_chain_id(ch_s);
 		if (cid < 0)
 			return -EINVAL;
+		if (strcmp(act_s, "accept") == 0 || strcmp(act_s, "allow") == 0)
+			pol_val = 1;
+		else if (strcmp(act_s, "drop") == 0 || strcmp(act_s, "deny") == 0)
+			pol_val = 0;
+		else
+			return -EINVAL;
+
+		mutex_lock(&sfw_txn_lock);
+		if (!sfw_txn_allows_caller_locked()) {
+			mutex_unlock(&sfw_txn_lock);
+			return -EBUSY;
+		}
 		spin_lock_irqsave(&sfw_pkt_lock, flags);
-		chain_default_policy[cid] =
-			(strcmp(act_s, "accept") == 0 || strcmp(act_s, "allow") == 0) ? 1 : 0;
+		chain_default_policy[cid] = pol_val;
 		spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+		if (!sfw_txn_active)
+			atomic64_inc(&sfw_policy_gen);
+		mutex_unlock(&sfw_txn_lock);
 		return count;
 	}
 
@@ -2120,21 +2494,34 @@ static ssize_t chains_proc_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	cid = parse_chain_id(ch_s);
-	if (cid < 0)
+	if (cid < 0 || pmin > 65535 || pmax > 65535 ||
+	    (pmax == 0 ? pmin != 0 : pmin > pmax))
 		return -EINVAL;
 
 	struct sfw_chain_rule r = {
 		.active = true,
 		.chain = (u8)cid,
-		.action = (strcmp(act_s, "allow") == 0 || strcmp(act_s, "accept") == 0) ? 1 : 0,
-		.proto = parse_proto(proto_s),
 		.dport_min = (u16)pmin,
 		.dport_max = (u16)pmax,
 	};
+	if (strcmp(act_s, "allow") == 0 || strcmp(act_s, "accept") == 0)
+		r.action = 1;
+	else if (strcmp(act_s, "drop") == 0 || strcmp(act_s, "deny") == 0)
+		r.action = 0;
+	else
+		return -EINVAL;
+
+	if (!parse_proto_strict(proto_s, &r.proto))
+		return -EINVAL;
+
 	if (strcmp(state_s, "established") == 0)
 		r.state_match = SFW_STATE_ESTABLISHED;
 	else if (strcmp(state_s, "new") == 0)
 		r.state_match = SFW_STATE_NEW;
+	else if (strcmp(state_s, "any") == 0 || strcmp(state_s, "*") == 0)
+		r.state_match = SFW_STATE_ANY;
+	else
+		return -EINVAL;
 
 	strscpy(r.in_dev, in_s, sizeof(r.in_dev));
 	strscpy(r.out_dev, out_s, sizeof(r.out_dev));
@@ -2145,18 +2532,29 @@ static ssize_t chains_proc_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 	r.family = fam; /* 0 if both src and dst are '*' -> matches both IPv4 & IPv6! */
 
+	mutex_lock(&sfw_txn_lock);
+	if (!sfw_txn_allows_caller_locked()) {
+		mutex_unlock(&sfw_txn_lock);
+		return -EBUSY;
+	}
 	spin_lock_irqsave(&sfw_pkt_lock, flags);
 	if (chain_rule_cnt >= SFW_MAX_CHAIN_RULES) {
 		spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+		mutex_unlock(&sfw_txn_lock);
 		return -ENOSPC;
 	}
 	chain_rules[chain_rule_cnt++] = r;
 	spin_unlock_irqrestore(&sfw_pkt_lock, flags);
+	if (!sfw_txn_active)
+		atomic64_inc(&sfw_policy_gen);
+	mutex_unlock(&sfw_txn_lock);
 	return count;
 }
 
 static int chains_proc_open(struct inode *inode, struct file *file)
 {
+	if (!pressure_caller_is_local_admin())
+		return -EPERM;
 	return single_open(file, chains_proc_show, NULL);
 }
 
@@ -2212,6 +2610,8 @@ static int ct_proc_show(struct seq_file *m, void *v)
 
 static int ct_proc_open(struct inode *inode, struct file *file)
 {
+	if (!pressure_caller_is_local_admin())
+		return -EPERM;
 	return single_open(file, ct_proc_show, NULL);
 }
 
@@ -2244,6 +2644,8 @@ static int stats_proc_show(struct seq_file *m, void *v)
 
 static int stats_proc_open(struct inode *inode, struct file *file)
 {
+	if (!pressure_caller_is_local_admin())
+		return -EPERM;
 	return single_open(file, stats_proc_show, NULL);
 }
 
@@ -2262,7 +2664,7 @@ static bool sfw_owner_alive(pid_t pid)
 	if (pid <= 0)
 		return false;
 	rcu_read_lock();
-	t = pid_task(find_vpid(pid), PIDTYPE_PID);
+	t = pid_task(find_pid_ns(pid, &init_pid_ns), PIDTYPE_PID);
 	if (t && t->exit_state == 0 && !(t->flags & PF_EXITING))
 		alive = true;
 	rcu_read_unlock();
@@ -2341,9 +2743,10 @@ static ssize_t sfw_txn_proc_write(struct file *file, const char __user *ubuf,
 
 	if (strcmp(cmd, "prepare") == 0) {
 		mutex_lock(&sfw_txn_lock);
-		if (!sfw_txn_active || !g_sfw_snap) {
+		if (!sfw_txn_active || !g_sfw_snap ||
+		    sfw_txn_owner_pid != task_tgid_nr(current)) {
 			mutex_unlock(&sfw_txn_lock);
-			return -EINVAL;
+			return !sfw_txn_active ? -EINVAL : -EBUSY;
 		}
 		sfw_txn_prepared = true;
 		mutex_unlock(&sfw_txn_lock);
@@ -2353,9 +2756,10 @@ static ssize_t sfw_txn_proc_write(struct file *file, const char __user *ubuf,
 	if (strcmp(cmd, "commit") == 0) {
 		struct sfw_pkt_txn_snap *snap;
 		mutex_lock(&sfw_txn_lock);
-		if (!sfw_txn_active || !g_sfw_snap) {
+		if (!sfw_txn_active || !g_sfw_snap ||
+		    sfw_txn_owner_pid != task_tgid_nr(current)) {
 			mutex_unlock(&sfw_txn_lock);
-			return -EINVAL;
+			return !sfw_txn_active ? -EINVAL : -EBUSY;
 		}
 		snap = g_sfw_snap;
 		g_sfw_snap = NULL;
@@ -2375,6 +2779,11 @@ static ssize_t sfw_txn_proc_write(struct file *file, const char __user *ubuf,
 		if (!sfw_txn_active || !g_sfw_snap) {
 			mutex_unlock(&sfw_txn_lock);
 			return -EINVAL;
+		}
+		if (sfw_txn_owner_pid != task_tgid_nr(current) &&
+		    sfw_owner_alive(sfw_txn_owner_pid)) {
+			mutex_unlock(&sfw_txn_lock);
+			return -EBUSY;
 		}
 		snap = g_sfw_snap;
 		spin_lock_irqsave(&sfw_pkt_lock, flags);
@@ -2414,7 +2823,7 @@ int sfw_nat_fwd_init(void)
 	proc_create("nat", 0600, sfw_proc_dir, &nat_proc_ops);
 	proc_create("chains", 0600, sfw_proc_dir, &chains_proc_ops);
 	proc_create("conntrack", 0400, sfw_proc_dir, &ct_proc_ops);
-	proc_create("stats", 0444, sfw_proc_dir, &stats_proc_ops);
+	proc_create("stats", 0400, sfw_proc_dir, &stats_proc_ops);
 	proc_create("txn", 0200, sfw_proc_dir, &sfw_txn_proc_ops);
 
 	pressure_register_sfw_pkt_hook(sfw_ipv4_pkt_hook);
@@ -2436,18 +2845,16 @@ void sfw_nat_fwd_exit(void)
 	if (sfw_proc_dir)
 		proc_remove(sfw_proc_dir);
 
+	mutex_lock(&sfw_txn_lock);
+	kvfree(g_sfw_snap);
+	g_sfw_snap = NULL;
+	WRITE_ONCE(sfw_txn_active, false);
+	mutex_unlock(&sfw_txn_lock);
+
 	spin_lock_irqsave(&sfw_pkt_lock, flags);
-	hash_for_each_safe(ct_orig_ht, bkt, tmp, ct, orig_node) {
-		hash_del(&ct->orig_node);
-		hash_del(&ct->reply_node);
-		kfree(ct);
-	}
-	ct_count = 0;
-	hash_for_each_safe(ct6_orig_ht, bkt, tmp, ct6, orig_node) {
-		hash_del(&ct6->orig_node);
-		hash_del(&ct6->reply_node);
-		kfree(ct6);
-	}
-	ct6_count = 0;
+	hash_for_each_safe(ct_orig_ht, bkt, tmp, ct, orig_node)
+		unlink_and_free_ct4_locked(ct);
+	hash_for_each_safe(ct6_orig_ht, bkt, tmp, ct6, orig_node)
+		unlink_and_free_ct6_locked(ct6);
 	spin_unlock_irqrestore(&sfw_pkt_lock, flags);
 }

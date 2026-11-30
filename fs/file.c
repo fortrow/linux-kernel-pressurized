@@ -618,13 +618,14 @@ static int alloc_fd(unsigned start, unsigned end, unsigned flags)
 	int error;
 	struct fdtable *fdt;
 #ifdef CONFIG_SECURITY_PRESSURE
-	bool pg_active = READ_ONCE(files->pressure_fd_mode) != 0;
+	bool pg_active;
 #endif
 
 	spin_lock(&files->file_lock);
 repeat:
 	fdt = files_fdtable(files);
 #ifdef CONFIG_SECURITY_PRESSURE
+	pg_active = READ_ONCE(files->pressure_fd_mode) != 0;
 	if (pg_active) {
 		unsigned int min_slot = max_t(unsigned int, start,
 					      PRESSURE_MIN_RAND_PRIV_FD);
@@ -770,6 +771,7 @@ static void noinline fd_install_slowpath(unsigned int fd, struct file *file)
 	if (WARN_ON_ONCE(pressure_vfs_decode_fd_install(files, fdt, fd, file,
 							&priv_fd) < 0)) {
 		spin_unlock(&files->file_lock);
+		fput(file);
 		return;
 	}
 	VFS_BUG_ON(rcu_access_pointer(fdt->fd[priv_fd]) != NULL);
@@ -806,6 +808,7 @@ void fd_install(unsigned int fd, struct file *file)
 	if (WARN_ON_ONCE(pressure_vfs_decode_fd_install(files, fdt, fd, file,
 							&priv_fd) < 0)) {
 		rcu_read_unlock_sched();
+		fput(file);
 		return;
 	}
 	VFS_BUG_ON(rcu_access_pointer(fdt->fd[priv_fd]) != NULL);
@@ -971,8 +974,7 @@ SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
 		return -EINVAL;
 
 #ifdef CONFIG_SECURITY_PRESSURE
-	if (unlikely(READ_ONCE(cur_fds->pressure_fd_mode)) &&
-	    fd >= 3 && max_fd < PRESSURE_MAX_PRIV_FD - 1) {
+	if (unlikely(READ_ONCE(cur_fds->pressure_fd_mode)) && max_fd >= 3) {
 		if (fd == max_fd && (fd & PRESSURE_PUB_FD_BIT)) {
 			unsigned int priv_fd = fd;
 			bool forged = false;
@@ -988,7 +990,7 @@ SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
 			rcu_read_unlock();
 			fd = priv_fd;
 			max_fd = priv_fd;
-		} else {
+		} else if (!(fd <= 3 && max_fd >= ~0U - 1U)) {
 			pressure_vfs_report_bad_fd(fd, 1);
 			return -EPERM;
 		}
@@ -1307,6 +1309,17 @@ struct file *fget_raw(unsigned int fd)
 }
 EXPORT_SYMBOL(fget_raw);
 
+struct file *fget_task_raw_slot(struct task_struct *task, unsigned int slot)
+{
+	struct file *file = NULL;
+
+	task_lock(task);
+	if (task->files)
+		file = __fget_files(task->files, slot, 0);
+	task_unlock(task);
+	return file;
+}
+
 struct file *fget_task(struct task_struct *task, unsigned int fd)
 {
 	struct file *file = NULL;
@@ -1317,9 +1330,7 @@ struct file *fget_task(struct task_struct *task, unsigned int fd)
 	task_lock(task);
 	if (task->files) {
 #ifdef CONFIG_SECURITY_PRESSURE
-		if (current->files &&
-		    READ_ONCE(current->files->pressure_fd_mode) &&
-		    READ_ONCE(task->files->pressure_fd_mode)) {
+		if (READ_ONCE(task->files->pressure_fd_mode)) {
 			rcu_read_lock();
 			if (pressure_vfs_decode_fd_rcu(task->files, fd,
 						       &priv_fd, &forged) < 0)
@@ -1693,28 +1704,27 @@ static int ksys_dup3(unsigned int oldfd, unsigned int newfd, int flags)
 	if (newfd >= rlimit(RLIMIT_NOFILE))
 		return -EBADF;
 
-	spin_lock(&files->file_lock);
-	if (pressure_vfs_decode_fd_rcu(files, oldfd, &old_priv_fd, &forged) < 0) {
-		spin_unlock(&files->file_lock);
-		if (forged)
-			pressure_vfs_report_bad_fd(oldfd, 1);
-		return -EBADF;
-	}
-	err = expand_files(files, newfd);
-	file = files_lookup_fd_locked(files, old_priv_fd);
+	/*
+	 * Decode oldfd, pin struct file, and enforce security_file_fd_lookup()
+	 * atomically via fget_raw() BEFORE expand_files() may drop file_lock!
+	 */
+	(void)old_priv_fd;
+	(void)forged;
+	file = fget_raw(oldfd);
 	if (unlikely(!file))
-		goto Ebadf;
+		return -EBADF;
+
+	spin_lock(&files->file_lock);
+	err = expand_files(files, newfd);
 	if (unlikely(err < 0)) {
 		if (err == -EMFILE)
-			goto Ebadf;
-		goto out_unlock;
+			err = -EBADF;
+		spin_unlock(&files->file_lock);
+		fput(file);
+		return err;
 	}
-	return do_dup2(files, file, newfd, flags);
-
-Ebadf:
-	err = -EBADF;
-out_unlock:
-	spin_unlock(&files->file_lock);
+	err = do_dup2(files, file, newfd, flags);
+	fput(file);
 	return err;
 }
 

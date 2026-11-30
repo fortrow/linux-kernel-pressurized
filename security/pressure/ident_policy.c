@@ -17,6 +17,7 @@
 #include <linux/dcache.h>
 #include <linux/kdev_t.h>
 #include <uapi/linux/major.h>
+#include <uapi/linux/magic.h>
 #include <linux/seq_file.h>
 #include <linux/export.h>
 #include <linux/tty.h>
@@ -404,10 +405,24 @@ static u8 classify_default_dev(dev_t rdev, umode_t mode, u8 *prov_out,
 	}
 
 	/* Keyboards, mice, evdev (major 13), uinput (10:223), hidraw (240+) */
-	if (maj == 13 || (maj == 10 && min == 223)) {
+	if (maj == 13 || (maj == 10 && min == 223) || maj >= 240) {
 		*max_sess_out = 1;
 		strscpy(label_buf, "dev:seat_input", 32);
 		return PDEV_SEAT_INPUT;
+	}
+
+	/* Raw SCSI generic (21), MSR (202), mapper/loop/kvm control */
+	if (maj == 21 || maj == 202 ||
+	    (maj == 10 && (min == 232 || min == 236 || min == 237))) {
+		strscpy(label_buf, "dev:storage_blk", 32);
+		return PDEV_STORAGE_BLK;
+	}
+
+	/* Virtual console screen memory /dev/vcs*, /dev/vcsa*, /dev/vcsu* (major 7) */
+	if (maj == 7) {
+		*max_sess_out = 1;
+		strscpy(label_buf, "dev:seat_tty", 32);
+		return PDEV_SEAT_TTY;
 	}
 
 	/* /dev/net/tun (10:200) */
@@ -773,7 +788,7 @@ int pressure_issue_uid_ticket(pid_t target_pid, uid_t pub_uid, u8 provenance,
 
 	/* Inspect the target task's REAL kernel controlling TTY and POSIX session */
 	rcu_read_lock();
-	target_tsk = pid_task(find_vpid(target_pid), PIDTYPE_PID);
+	target_tsk = pid_task(find_pid_ns(target_pid, &init_pid_ns), PIDTYPE_PID);
 	if (target_tsk)
 		get_task_struct(target_tsk);
 	rcu_read_unlock();
@@ -1427,6 +1442,10 @@ int pressure_add_transition_rule(const char *from_subj, const char *exe_obj,
 
 	if (!from_subj || !exe_obj || !to_subj)
 		return -EINVAL;
+	if ((acct_type != PRESSURE_ACCT_HUMAN &&
+	     acct_type != PRESSURE_ACCT_DAEMON) ||
+	    fd_mode > PRESSURE_TRANS_FD_POSIX)
+		return -EINVAL;
 	if (strncmp(exe_obj, "obj:", 4) != 0 || !exe_obj[4] ||
 	    strchr(exe_obj, '*'))
 		return -EINVAL;
@@ -1516,7 +1535,7 @@ int pressure_format_transitions(struct seq_file *m, void *v)
 	rcu_read_lock();
 	pack = rcu_dereference(g_active_pack);
 	if (pack) {
-		list_for_each_entry(n, &pack->trans_order, order_node) {
+		list_for_each_entry_rcu(n, &pack->trans_order, order_node) {
 			const char *fstr =
 				(n->r.fd_mode == PRESSURE_TRANS_FD_CRYPTO) ? "crypto" :
 				(n->r.fd_mode == PRESSURE_TRANS_FD_POSIX) ? "posix" :
@@ -1634,7 +1653,7 @@ bool pressure_unix_eval_rule(const char *subj, u16 sock_type, u32 op_bit,
 		return false;
 	}
 
-	list_for_each_entry(un, &pack->unix_order, order_node) {
+	list_for_each_entry_rcu(un, &pack->unix_order, order_node) {
 		const struct pressure_unix_rule *r = &un->r;
 
 		if (!r->active)
@@ -1735,31 +1754,37 @@ void pressure_refresh_inode_xattr(struct dentry *dentry, struct inode *inode)
 	if (!dentry || !(inode->i_sb->s_flags & SB_ACTIVE))
 		return;
 	if (!(inode->i_opflags & IOP_XATTR)) {
-		ib->initialized = true;
+		smp_store_release(&ib->initialized, true);
 		return;
 	}
 
 	sz = __vfs_getxattr(dentry, inode, XATTR_NAME_PRESSURE, &xdisk,
 			    sizeof(xdisk));
-	ib->initialized = true;
+	if (sz < 0 && sz != -ENODATA && sz != -EOPNOTSUPP && sz != -ERANGE)
+		return;
+
 	if ((sz == sizeof(struct pressure_xattr_disk) &&
 	     xdisk.magic == PRESSURE_XATTR_MAGIC) ||
 	    (sz == sizeof(struct pressure_xattr_disk_v2) &&
 	     xdisk.magic == PRESSURE_XATTR_MAGIC_V2)) {
+		unsigned long irqflags;
 		u64 owner_kpriv = 0;
 
+		if (xdisk.owner_pub_uid)
+			pressure_lookup_user_kpriv(xdisk.owner_pub_uid,
+						   &owner_kpriv, NULL, NULL);
+		xdisk.label[sizeof(xdisk.label) - 1] = '\0';
+
+		spin_lock_irqsave(&ib->lock, irqflags);
 		ib->flags = (ib->flags & ~PRESSURE_XATTR_FLAG_MASK) |
 			    (xdisk.flags & PRESSURE_XATTR_FLAG_MASK);
 		if (xdisk.file_pub_id)
 			ib->obj_pub_id = xdisk.file_pub_id;
 		ib->owner_pub_uid = xdisk.owner_pub_uid;
-		if (xdisk.owner_pub_uid &&
-		    pressure_lookup_user_kpriv(xdisk.owner_pub_uid,
-					       &owner_kpriv, NULL, NULL))
+		if (owner_kpriv)
 			ib->owner_kpriv_uid = owner_kpriv;
-		xdisk.label[sizeof(xdisk.label) - 1] = '\0';
 		strscpy(ib->label, xdisk.label, sizeof(ib->label));
-		ib->hash_verified = false;
+		smp_store_release(&ib->hash_verified, false);
 		if (sz == sizeof(struct pressure_xattr_disk_v2) &&
 		    xdisk.magic == PRESSURE_XATTR_MAGIC_V2) {
 			ib->mls_min_level = xdisk.mls_min_level;
@@ -1772,8 +1797,9 @@ void pressure_refresh_inode_xattr(struct dentry *dentry, struct inode *inode)
 			ib->mls_cats = 0;
 			memset(ib->expected_sha256, 0, 32);
 		}
-		ib->initialized = true;
+		spin_unlock_irqrestore(&ib->lock, irqflags);
 	}
+	smp_store_release(&ib->initialized, true);
 }
 
 /*
@@ -1908,7 +1934,10 @@ int pressure_check_inode_access(const struct cred *cred, struct inode *inode,
 				}
 				break;
 			default:
-				if (prov == PRESSURE_PROV_REMOTE && !matched_rule) {
+				if (!matched_rule &&
+				    (prov == PRESSURE_PROV_REMOTE ||
+				     cb->confined ||
+				     cb->account_type == PRESSURE_ACCT_DAEMON)) {
 					pressure_record_violation(
 						current, PVIO_DEV_ACCESS_DENIED,
 						(u32)d->rdev, d->name);
@@ -1962,7 +1991,11 @@ int pressure_check_inode_access(const struct cred *cred, struct inode *inode,
 		    (!matched && (ib->flags & PRESSURE_FILE_PROTECTED)) ||
 		    (!matched && pmode == PRESSURE_MODE_STRICT &&
 		     cb->confined && cb->account_type != PRESSURE_ACCT_AUTHD &&
-		     !ib->is_device)) {
+		     !ib->is_device && !S_ISSOCK(inode->i_mode) &&
+		     !IS_PRIVATE(inode) &&
+		     !(inode->i_sb &&
+		       (inode->i_sb->s_magic == PIPEFS_MAGIC ||
+			inode->i_sb->s_magic == ANON_INODE_FS_MAGIC)))) {
 			if (pmode == PRESSURE_MODE_MINIMUM &&
 			    prov != PRESSURE_PROV_REMOTE &&
 			    !(ib->flags & PRESSURE_FILE_PROTECTED) &&
@@ -2093,7 +2126,7 @@ static bool txn_owner_alive(pid_t pid)
 	if (pid <= 0)
 		return false;
 	rcu_read_lock();
-	t = pid_task(find_vpid(pid), PIDTYPE_PID);
+	t = pid_task(find_pid_ns(pid, &init_pid_ns), PIDTYPE_PID);
 	if (t && t->exit_state == 0 && !(t->flags & PF_EXITING))
 		alive = true;
 	rcu_read_unlock();
@@ -2502,7 +2535,7 @@ int pressure_sfw_authorize(struct task_struct *peer_task,
 	rcu_read_lock();
 	pack = rcu_dereference(g_active_pack);
 	if (pack) {
-		list_for_each_entry(sn, &pack->sfw_order, order_node) {
+		list_for_each_entry_rcu(sn, &pack->sfw_order, order_node) {
 			const struct sfw_firewall_rule *r = &sn->r;
 
 			if (r->family != 0 && r->family != AF_INET)
@@ -2551,9 +2584,14 @@ int pressure_sfw_authorize(struct task_struct *peer_task,
 		char det[48];
 		snprintf(det, sizeof(det), "sfw_dir=%u port=%u dev=%s",
 			 dir, host_port, (ifname && ifname[0]) ? ifname : dev_lbl);
-		pressure_record_violation(peer_task ? peer_task : current,
-					  PVIO_SFW_FIREWALL_DROP,
-					  ntohl(ipv4_addr), det);
+		if (dir == SFW_DIR_RECV)
+			pressure_record_audit_nostrike(peer_task ? peer_task : current,
+						       PVIO_SFW_FIREWALL_DROP,
+						       ntohl(ipv4_addr), det);
+		else
+			pressure_record_violation(peer_task ? peer_task : current,
+						  PVIO_SFW_FIREWALL_DROP,
+						  ntohl(ipv4_addr), det);
 		if (READ_ONCE(pressure_enforce))
 			return -EACCES;
 	}
@@ -2630,7 +2668,7 @@ int pressure_sfw_authorize6(struct task_struct *peer_task,
 	rcu_read_lock();
 	pack = rcu_dereference(g_active_pack);
 	if (pack) {
-		list_for_each_entry(sn, &pack->sfw_order, order_node) {
+		list_for_each_entry_rcu(sn, &pack->sfw_order, order_node) {
 			const struct sfw_firewall_rule *r = &sn->r;
 
 			if (r->family != AF_INET6)
@@ -2679,9 +2717,16 @@ int pressure_sfw_authorize6(struct task_struct *peer_task,
 		char det[48];
 		snprintf(det, sizeof(det), "sfw6_dir=%u port=%u dev=%s",
 			 dir, host_port, (ifname && ifname[0]) ? ifname : dev_lbl);
-		pressure_record_violation(peer_task ? peer_task : current,
-					  PVIO_SFW_FIREWALL_DROP,
-					  ntohl(ipv6_addr->s6_addr32[3]), det);
+		if (dir == SFW_DIR_RECV)
+			pressure_record_audit_nostrike(peer_task ? peer_task : current,
+						       PVIO_SFW_FIREWALL_DROP,
+						       ntohl(ipv6_addr->s6_addr32[3]),
+						       det);
+		else
+			pressure_record_violation(peer_task ? peer_task : current,
+						  PVIO_SFW_FIREWALL_DROP,
+						  ntohl(ipv6_addr->s6_addr32[3]),
+						  det);
 		if (READ_ONCE(pressure_enforce))
 			return -EACCES;
 	}
@@ -2748,7 +2793,7 @@ int pressure_format_policy(struct seq_file *m, void *v)
 	rcu_read_lock();
 	pack = rcu_dereference(g_active_pack);
 	if (pack) {
-		list_for_each_entry(n, &pack->policy_order, order_node) {
+		list_for_each_entry_rcu(n, &pack->policy_order, order_node) {
 			const struct pressure_policy_rule *r = &n->r;
 
 			seq_printf(m, "idx=%u action=%s subj=%s obj=%s dev=%s events=0x%x max_prov=%u\n",
@@ -2772,7 +2817,7 @@ int pressure_format_sfw_rules(struct seq_file *m, void *v)
 	rcu_read_lock();
 	pack = rcu_dereference(g_active_pack);
 	if (pack) {
-		list_for_each_entry(sn, &pack->sfw_order, order_node) {
+		list_for_each_entry_rcu(sn, &pack->sfw_order, order_node) {
 			const struct sfw_firewall_rule *r = &sn->r;
 			const char *sl = r->subj_label[0] ? r->subj_label : "*";
 
@@ -2806,7 +2851,7 @@ int pressure_format_unix_rules(struct seq_file *m, void *v)
 	rcu_read_lock();
 	pack = rcu_dereference(g_active_pack);
 	if (pack) {
-		list_for_each_entry(un, &pack->unix_order, order_node) {
+		list_for_each_entry_rcu(un, &pack->unix_order, order_node) {
 			const struct pressure_unix_rule *r = &un->r;
 			const char *tstr = (r->sock_type == SOCK_STREAM) ? "stream" :
 					   (r->sock_type == SOCK_DGRAM) ? "dgram" :

@@ -4,6 +4,8 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +13,26 @@
 #include <unistd.h>
 
 #include "sfw_dns.h"
+
+static bool is_public_ipv4(struct in_addr address)
+{
+	uint32_t ip = ntohl(address.s_addr);
+
+	if ((ip & 0xff000000U) == 0x00000000U) return false; /* 0.0.0.0/8 */
+	if ((ip & 0xff000000U) == 0x0a000000U) return false; /* 10.0.0.0/8 */
+	if ((ip & 0xffc00000U) == 0x64400000U) return false; /* 100.64.0.0/10 */
+	if ((ip & 0xff000000U) == 0x7f000000U) return false; /* 127.0.0.0/8 */
+	if ((ip & 0xffff0000U) == 0xa9fe0000U) return false; /* 169.254.0.0/16 */
+	if ((ip & 0xfff00000U) == 0xac100000U) return false; /* 172.16.0.0/12 */
+	if ((ip & 0xffffff00U) == 0xc0000000U) return false; /* 192.0.0.0/24 */
+	if ((ip & 0xffffff00U) == 0xc0000200U) return false; /* 192.0.2.0/24 */
+	if ((ip & 0xffff0000U) == 0xc0a80000U) return false; /* 192.168.0.0/16 */
+	if ((ip & 0xfffe0000U) == 0xc6120000U) return false; /* 198.18.0.0/15 */
+	if ((ip & 0xffffff00U) == 0xc6336400U) return false; /* 198.51.100.0/24 */
+	if ((ip & 0xffffff00U) == 0xcb007100U) return false; /* 203.0.113.0/24 */
+	if (ip >= 0xe0000000U)                 return false; /* 224.0.0.0/4 + reserved */
+	return true;
+}
 
 static int run_curl(const char *url, const char *mapping)
 {
@@ -29,6 +51,7 @@ static int run_curl(const char *url, const char *mapping)
 	}
 	if (!child) {
 		int input = open("/dev/null", O_RDONLY);
+		char preload_env[128];
 
 		close(output[0]);
 		if (input < 0 || dup2(input, STDIN_FILENO) < 0 ||
@@ -42,15 +65,21 @@ static int run_curl(const char *url, const char *mapping)
 				access("/usr/lib/libpressureshim.so", R_OK) == 0 ?
 				"/usr/lib/libpressureshim.so" :
 				"/lib/x86_64-linux-gnu/libpressureshim.so";
-			if (setenv("LD_PRELOAD", shim, 1) < 0)
-				_exit(1);
+			snprintf(preload_env, sizeof(preload_env), "LD_PRELOAD=%s", shim);
 		}
-		execl("/usr/libexec/pressure-curl", "curl", "-q", "--ipv4",
-		      "--silent", "--show-error", "--globoff", "--noproxy", "*",
-		      "--proto", "=https", "--connect-timeout", "10",
-		      "--max-time", "120", "--fail", "--cacert",
-		      "/etc/ssl/certs/ca-certificates.crt", "--resolve",
-		      mapping, "--url", url, (char *)NULL);
+		{
+			char *const clean_env[] = {
+				"PATH=/usr/bin:/bin",
+				preload_env,
+				NULL
+			};
+			execle("/usr/libexec/pressure-curl", "curl", "-q", "--ipv4",
+			       "--silent", "--show-error", "--globoff", "--noproxy", "*",
+			       "--proto", "=https", "--connect-timeout", "10",
+			       "--max-time", "120", "--fail", "--cacert",
+			       "/etc/ssl/certs/ca-certificates.crt", "--resolve",
+			       mapping, "--url", url, (char *)NULL, clean_env);
+		}
 		perror("sfw-curl");
 		_exit(1);
 	}
@@ -119,7 +148,8 @@ int main(int argc, char **argv)
 		    !WIFEXITED(status) || WEXITSTATUS(status))
 			goto dns_error;
 	}
-	if (!inet_ntop(AF_INET, &address, text, sizeof(text)))
+	if (!is_public_ipv4(address) ||
+	    !inet_ntop(AF_INET, &address, text, sizeof(text)))
 		goto dns_error;
 	snprintf(mapping, sizeof(mapping), "%s:443:%s", host, text);
 	return run_curl(argv[1], mapping);

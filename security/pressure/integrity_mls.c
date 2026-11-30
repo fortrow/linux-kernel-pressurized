@@ -69,7 +69,9 @@ int pressure_verify_file_integrity(struct file *file)
 	struct sha256_ctx sctx;
 	u8 digest[SHA256_DIGEST_SIZE];
 	u64 cur_iver;
-	s64 cur_mtime;
+	struct timespec64 cur_mtime;
+	u8 expected_snap[SHA256_DIGEST_SIZE];
+	unsigned long irqflags;
 	loff_t pos = 0;
 	void *buf;
 
@@ -83,11 +85,12 @@ int pressure_verify_file_integrity(struct file *file)
 		return 0;
 
 	cur_iver = inode_query_iversion(inode);
-	cur_mtime = inode_get_mtime_sec(inode);
+	cur_mtime = inode_get_mtime(inode);
 
-	if (READ_ONCE(ib->hash_verified) &&
+	if (smp_load_acquire(&ib->hash_verified) &&
 	    READ_ONCE(ib->verified_iversion) == cur_iver &&
-	    READ_ONCE(ib->verified_mtime_sec) == cur_mtime)
+	    READ_ONCE(ib->verified_mtime_sec) == cur_mtime.tv_sec &&
+	    READ_ONCE(ib->verified_mtime_nsec) == cur_mtime.tv_nsec)
 		return 0;
 
 	if (!(file->f_mode & FMODE_READ)) {
@@ -96,6 +99,10 @@ int pressure_verify_file_integrity(struct file *file)
 					  "pinned_file_unreadable");
 		return READ_ONCE(pressure_enforce) ? -EACCES : 0;
 	}
+
+	spin_lock_irqsave(&ib->lock, irqflags);
+	memcpy(expected_snap, ib->expected_sha256, SHA256_DIGEST_SIZE);
+	spin_unlock_irqrestore(&ib->lock, irqflags);
 
 	buf = kvmalloc(16384, GFP_KERNEL);
 	if (!buf)
@@ -116,8 +123,8 @@ int pressure_verify_file_integrity(struct file *file)
 	sha256_final(&sctx, digest);
 	kvfree(buf);
 
-	if (crypto_memneq(digest, ib->expected_sha256, SHA256_DIGEST_SIZE)) {
-		WRITE_ONCE(ib->hash_verified, false);
+	if (crypto_memneq(digest, expected_snap, SHA256_DIGEST_SIZE)) {
+		smp_store_release(&ib->hash_verified, false);
 		pressure_record_violation(current, PVIO_INTEGRITY_MISMATCH,
 					  (u32)inode->i_ino,
 					  ib->label[0] ? ib->label :
@@ -127,9 +134,15 @@ int pressure_verify_file_integrity(struct file *file)
 		return 0;
 	}
 
-	WRITE_ONCE(ib->verified_iversion, cur_iver);
-	WRITE_ONCE(ib->verified_mtime_sec, cur_mtime);
-	WRITE_ONCE(ib->hash_verified, true);
+	spin_lock_irqsave(&ib->lock, irqflags);
+	if (!memcmp(expected_snap, ib->expected_sha256, SHA256_DIGEST_SIZE) &&
+	    inode_query_iversion(inode) == cur_iver) {
+		WRITE_ONCE(ib->verified_iversion, cur_iver);
+		WRITE_ONCE(ib->verified_mtime_sec, cur_mtime.tv_sec);
+		WRITE_ONCE(ib->verified_mtime_nsec, cur_mtime.tv_nsec);
+		smp_store_release(&ib->hash_verified, true);
+	}
+	spin_unlock_irqrestore(&ib->lock, irqflags);
 	return 0;
 }
 
@@ -286,14 +299,29 @@ static void current_boot_exe_label(char *out, size_t sz, bool *trusted_sure_out)
 		}
 		if (exe->f_path.dentry) {
 			struct dentry *de = exe->f_path.dentry;
-			struct dentry *par = de->d_parent;
+			struct name_snapshot nm;
+			bool in_sys_bin = false;
 
-			snprintf(out, sz, "exe:%s", de->d_name.name);
-			if (trusted_sure_out && root_clean &&
-			    !strcmp(de->d_name.name, "sure") && par &&
-			    (!strcmp(par->d_name.name, "sbin") ||
-			     !strcmp(par->d_name.name, "bin")))
+			rcu_read_lock();
+			if (de->d_parent && de->d_parent->d_parent) {
+				const struct dentry *par = de->d_parent;
+				const struct dentry *gpar = par->d_parent;
+
+				if ((!strcmp(par->d_name.name, "sbin") ||
+				     !strcmp(par->d_name.name, "bin")) &&
+				    (IS_ROOT(gpar) ||
+				     (!strcmp(gpar->d_name.name, "usr") &&
+				      IS_ROOT(gpar->d_parent))))
+					in_sys_bin = true;
+			}
+			rcu_read_unlock();
+
+			take_dentry_name_snapshot(&nm, de);
+			snprintf(out, sz, "exe:%s", nm.name.name);
+			if (trusted_sure_out && root_clean && in_sys_bin &&
+			    !strcmp(nm.name.name, "sure"))
 				*trusted_sure_out = true;
+			release_dentry_name_snapshot(&nm);
 			fput(exe);
 			return;
 		}

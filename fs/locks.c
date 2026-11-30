@@ -2619,13 +2619,17 @@ int fcntl_setlk(unsigned int fd, struct file *filp, unsigned int cmd,
 	if (!error && file_lock->c.flc_type != F_UNLCK &&
 	    !(file_lock->c.flc_flags & FL_OFDLCK)) {
 		struct files_struct *files = current->files;
+		unsigned int priv_fd = fd;
 		/*
 		 * We need that spin_lock here - it prevents reordering between
 		 * update of i_flctx->flc_posix and check for it done in
 		 * close(). rcu_read_lock() wouldn't do.
 		 */
 		spin_lock(&files->file_lock);
-		f = files_lookup_fd_locked(files, fd);
+		if (pressure_vfs_decode_fd_rcu(files, fd, &priv_fd, NULL) < 0)
+			f = NULL;
+		else
+			f = files_lookup_fd_locked(files, priv_fd);
 		spin_unlock(&files->file_lock);
 		if (f != filp) {
 			locks_remove_posix(filp, files);
@@ -2741,13 +2745,17 @@ int fcntl_setlk64(unsigned int fd, struct file *filp, unsigned int cmd,
 	if (!error && file_lock->c.flc_type != F_UNLCK &&
 	    !(file_lock->c.flc_flags & FL_OFDLCK)) {
 		struct files_struct *files = current->files;
+		unsigned int priv_fd = fd;
 		/*
 		 * We need that spin_lock here - it prevents reordering between
 		 * update of i_flctx->flc_posix and check for it done in
 		 * close(). rcu_read_lock() wouldn't do.
 		 */
 		spin_lock(&files->file_lock);
-		f = files_lookup_fd_locked(files, fd);
+		if (pressure_vfs_decode_fd_rcu(files, fd, &priv_fd, NULL) < 0)
+			f = NULL;
+		else
+			f = files_lookup_fd_locked(files, priv_fd);
 		spin_unlock(&files->file_lock);
 		if (f != filp) {
 			locks_remove_posix(filp, files);

@@ -62,6 +62,7 @@
 #include <net/scm.h>
 #include <net/ip.h>
 #include <net/ipv6.h>
+#include <net/route.h>
 #include <net/af_unix.h>
 #include <uapi/linux/sfw.h>
 #include "sfw_internal.h"
@@ -259,6 +260,10 @@ static void sfw_schedule_ctx(struct sfw_conn_ctx *ctx)
 	}
 }
 
+static void (*sfw_def_tcp_data_ready)(struct sock *sk);
+static void (*sfw_def_tcp_write_space)(struct sock *sk);
+static void (*sfw_def_tcp_state_change)(struct sock *sk);
+
 static void sfw_sk_data_ready(struct sock *sk)
 {
 	struct sfw_sk_hook *hook;
@@ -269,9 +274,11 @@ static void sfw_sk_data_ready(struct sock *sk)
 	if (hook) {
 		orig = hook->orig_data_ready;
 		sfw_schedule_ctx(hook->ctx);
+	} else {
+		orig = READ_ONCE(sfw_def_tcp_data_ready);
 	}
 	rcu_read_unlock();
-	if (orig)
+	if (orig && orig != sfw_sk_data_ready)
 		orig(sk);
 }
 
@@ -285,9 +292,11 @@ static void sfw_sk_write_space(struct sock *sk)
 	if (hook) {
 		orig = hook->orig_write_space;
 		sfw_schedule_ctx(hook->ctx);
+	} else {
+		orig = READ_ONCE(sfw_def_tcp_write_space);
 	}
 	rcu_read_unlock();
-	if (orig)
+	if (orig && orig != sfw_sk_write_space)
 		orig(sk);
 }
 
@@ -301,9 +310,11 @@ static void sfw_sk_state_change(struct sock *sk)
 	if (hook) {
 		orig = hook->orig_state_change;
 		sfw_schedule_ctx(hook->ctx);
+	} else {
+		orig = READ_ONCE(sfw_def_tcp_state_change);
 	}
 	rcu_read_unlock();
-	if (orig)
+	if (orig && orig != sfw_sk_state_change)
 		orig(sk);
 }
 
@@ -316,11 +327,28 @@ static void sfw_install_sk_hook(struct sfw_conn_ctx *ctx, struct socket *sock,
 		return;
 	sk = sock->sk;
 	write_lock_bh(&sk->sk_callback_lock);
+	if (sk_is_tcp(sk)) {
+		if (!READ_ONCE(sfw_def_tcp_data_ready) &&
+		    sk->sk_data_ready != sfw_sk_data_ready)
+			WRITE_ONCE(sfw_def_tcp_data_ready, sk->sk_data_ready);
+		if (!READ_ONCE(sfw_def_tcp_write_space) &&
+		    sk->sk_write_space != sfw_sk_write_space)
+			WRITE_ONCE(sfw_def_tcp_write_space, sk->sk_write_space);
+		if (!READ_ONCE(sfw_def_tcp_state_change) &&
+		    sk->sk_state_change != sfw_sk_state_change)
+			WRITE_ONCE(sfw_def_tcp_state_change, sk->sk_state_change);
+	}
 	hook->ctx = ctx;
-	hook->orig_data_ready = sk->sk_data_ready;
-	hook->orig_write_space = sk->sk_write_space;
-	hook->orig_state_change = sk->sk_state_change;
-	rcu_assign_pointer(sk->sk_user_data, hook);
+	hook->orig_data_ready = (sk->sk_data_ready == sfw_sk_data_ready) ?
+				READ_ONCE(sfw_def_tcp_data_ready) :
+				sk->sk_data_ready;
+	hook->orig_write_space = (sk->sk_write_space == sfw_sk_write_space) ?
+				 READ_ONCE(sfw_def_tcp_write_space) :
+				 sk->sk_write_space;
+	hook->orig_state_change = (sk->sk_state_change == sfw_sk_state_change) ?
+				  READ_ONCE(sfw_def_tcp_state_change) :
+				  sk->sk_state_change;
+	__rcu_assign_sk_user_data_with_flags(sk, hook, SK_USER_DATA_NOCOPY);
 	sk->sk_data_ready = sfw_sk_data_ready;
 	sk->sk_write_space = sfw_sk_write_space;
 	sk->sk_state_change = sfw_sk_state_change;
@@ -337,10 +365,13 @@ static void sfw_remove_sk_hook(struct socket *sock, struct sfw_sk_hook *hook)
 	sk = sock->sk;
 	write_lock_bh(&sk->sk_callback_lock);
 	if (hook->installed) {
-		sk->sk_data_ready = hook->orig_data_ready;
-		sk->sk_write_space = hook->orig_write_space;
-		sk->sk_state_change = hook->orig_state_change;
-		rcu_assign_pointer(sk->sk_user_data, NULL);
+		if (hook->orig_data_ready)
+			sk->sk_data_ready = hook->orig_data_ready;
+		if (hook->orig_write_space)
+			sk->sk_write_space = hook->orig_write_space;
+		if (hook->orig_state_change)
+			sk->sk_state_change = hook->orig_state_change;
+		rcu_assign_pointer(__sk_user_data(sk), NULL);
 		hook->installed = false;
 	}
 	write_unlock_bh(&sk->sk_callback_lock);
@@ -508,11 +539,70 @@ static void taint_client_remote(struct sfw_conn_ctx *ctx,
 
 		rcu_read_lock();
 		ot = pid_task(ctx->peer_pid, PIDTYPE_PID);
-		if (ot)
+		if (ot && pressure_sfw_principal_valid_match(&ctx->principal,
+							     ot,
+							     __task_cred(ot)))
 			pressure_taint_task_remote(ot);
 		rcu_read_unlock();
 	}
+	ctx->auth_prov = PRESSURE_PROV_REMOTE;
 	ctx->remote_tainted_done = true;
+}
+
+static void canonicalize_dst_v4(__be32 *addr)
+{
+	if (*addr == htonl(INADDR_ANY))
+		*addr = htonl(INADDR_LOOPBACK);
+}
+
+static void canonicalize_dst_v6(struct in6_addr *addr6)
+{
+	if (ipv6_addr_any(addr6)) {
+		memset(addr6, 0, sizeof(*addr6));
+		addr6->s6_addr[15] = 1;
+	} else if (ipv6_addr_v4mapped(addr6) &&
+		   addr6->s6_addr32[3] == htonl(INADDR_ANY)) {
+		addr6->s6_addr32[3] = htonl(INADDR_LOOPBACK);
+	}
+}
+
+static bool ipv4_dst_is_local(__be32 addr)
+{
+	return ipv4_is_loopback(addr) ||
+	       inet_addr_type(&init_net, addr) == RTN_LOCAL;
+}
+
+static int authorize_sfw_v4(struct task_struct *peer_task,
+			    const struct cred *req_cred, u32 dir,
+			    __be32 addr, u16 hport, const char *ifname,
+			    u64 token)
+{
+	const char *eff_if = ifname;
+
+	if (!req_cred)
+		return -EACCES;
+	if ((dir == SFW_DIR_CONNECT || dir == SFW_DIR_SEND) &&
+	    !ipv4_is_loopback(addr) && ipv4_dst_is_local(addr) &&
+	    pressure_sfw_effective_prov(peer_task, req_cred) ==
+	    PRESSURE_PROV_REMOTE)
+		addr = htonl(INADDR_LOOPBACK);
+	return pressure_sfw_authorize(peer_task, req_cred, dir, addr, hport,
+				      eff_if, token);
+}
+
+static int authorize_sfw_v6(struct task_struct *peer_task,
+			    const struct cred *req_cred, u32 dir,
+			    const struct in6_addr *addr6, u16 hport,
+			    const char *ifname, u64 token)
+{
+	if (!req_cred)
+		return -EACCES;
+	if (ipv6_addr_v4mapped(addr6))
+		return authorize_sfw_v4(peer_task, req_cred, dir,
+					addr6->s6_addr32[3], hport, ifname,
+					token);
+	return pressure_sfw_authorize6(peer_task, req_cred, dir, addr6, hport,
+				       ifname, token);
 }
 
 static int validate_and_bind_dev(struct socket *ip_sock, u16 family,
@@ -570,16 +660,39 @@ static void resolve_sender_task_cred(struct sfw_conn_ctx *ctx,
 {
 	struct task_struct *t = NULL;
 	const struct cred *c = NULL;
+	bool mismatch = false;
 
 	rcu_read_lock();
-	if (sender_pid)
-		t = pid_task(sender_pid, PIDTYPE_PID);
-	if (!t && ctx->peer_pid)
-		t = pid_task(ctx->peer_pid, PIDTYPE_PID);
+	if (sender_pid) {
+		struct task_struct *st = pid_task(sender_pid, PIDTYPE_PID);
+
+		if (st) {
+			if (pressure_sfw_principal_valid_match(&ctx->principal,
+							       st,
+							       __task_cred(st)))
+				t = st;
+			else
+				mismatch = true;
+		}
+	}
+	if (!t && !mismatch && ctx->peer_pid) {
+		struct task_struct *pt = pid_task(ctx->peer_pid, PIDTYPE_PID);
+
+		if (pt) {
+			if (pressure_sfw_principal_valid_match(&ctx->principal,
+							       pt,
+							       __task_cred(pt)))
+				t = pt;
+			else
+				mismatch = true;
+		}
+	}
 	if (t) {
 		get_task_struct(t);
 		c = get_task_cred(t);
-	} else if (ctx->peer_cred) {
+	} else if (!mismatch && ctx->peer_cred &&
+		   pressure_sfw_principal_valid_match(&ctx->principal, NULL,
+						      ctx->peer_cred)) {
 		c = get_cred(ctx->peer_cred);
 	}
 	rcu_read_unlock();
@@ -591,31 +704,46 @@ static void resolve_sender_task_cred(struct sfw_conn_ctx *ctx,
 static int ksock_recv_nonblock_cred(struct socket *sock, void *buf, size_t len,
 				    struct pid **sender_pid_out)
 {
-	char cbuf[CMSG_SPACE(sizeof(struct ucred))];
-	struct msghdr msg = {};
+	char cbuf[CMSG_SPACE(sizeof(struct ucred))] __aligned(sizeof(long));
+	struct msghdr msg = {
+		.msg_control = cbuf,
+		.msg_controllen = sizeof(cbuf),
+	};
 	struct kvec iov = { .iov_base = buf, .iov_len = len };
 	int r;
 
-	if (sender_pid_out) {
+	if (sender_pid_out)
 		*sender_pid_out = NULL;
-		memset(cbuf, 0, sizeof(cbuf));
-		msg.msg_control = cbuf;
-		msg.msg_controllen = sizeof(cbuf);
-	}
+	if (!sock || !sock->sk)
+		return -EBADF;
 
+	memset(cbuf, 0, sizeof(cbuf));
+	/*
+	 * msg.msg_control_is_user is false: scm_recv_unix() writes kernel
+	 * SCM_CREDENTIALS into cbuf while rejecting & freeing any SCM_RIGHTS
+	 * file list with MSG_CTRUNC (zero init_files FD leak).
+	 */
 	r = kernel_recvmsg(sock, &msg, &iov, 1, len, MSG_DONTWAIT);
+	if (msg.msg_flags & MSG_CTRUNC)
+		return -EPERM;
 	if (r > 0 && sender_pid_out) {
-		size_t used = sizeof(cbuf) - msg.msg_controllen;
-		struct cmsghdr *cm = (struct cmsghdr *)cbuf;
+		size_t recvd_clen = sizeof(cbuf) - msg.msg_controllen;
 
-		if (used >= CMSG_LEN(sizeof(struct ucred)) &&
-		    cm->cmsg_level == SOL_SOCKET &&
-		    cm->cmsg_type == SCM_CREDENTIALS) {
-			struct ucred uc;
+		if (recvd_clen >= CMSG_LEN(sizeof(struct ucred))) {
+			struct cmsghdr *cmsg = (struct cmsghdr *)cbuf;
 
-			memcpy(&uc, CMSG_DATA(cm), sizeof(uc));
-			if (uc.pid > 0)
-				*sender_pid_out = find_get_pid(uc.pid);
+			if (cmsg->cmsg_level == SOL_SOCKET &&
+			    cmsg->cmsg_type == SCM_CREDENTIALS &&
+			    cmsg->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {
+				struct ucred uc;
+
+				memcpy(&uc, CMSG_DATA(cmsg), sizeof(uc));
+				if (uc.pid > 0) {
+					rcu_read_lock();
+					*sender_pid_out = get_pid(find_pid_ns(uc.pid, &init_pid_ns));
+					rcu_read_unlock();
+				}
+			}
 		}
 	}
 	return r;
@@ -738,6 +866,9 @@ static u8 peek_sender_live_prov(struct sfw_conn_ctx *ctx,
 	const struct cred *c = NULL;
 	u8 prov;
 
+	if (ctx->auth_prov == PRESSURE_PROV_REMOTE)
+		return PRESSURE_PROV_REMOTE;
+
 	rcu_read_lock();
 	if (sender_pid)
 		t = pid_task(sender_pid, PIDTYPE_PID);
@@ -749,13 +880,16 @@ static u8 peek_sender_live_prov(struct sfw_conn_ctx *ctx,
 	return prov;
 }
 
-static int sfw_enter_stream_pipe_prep(struct sfw_conn_ctx *ctx)
+static int sfw_enter_stream_pipe_prep(struct sfw_conn_ctx *ctx,
+				      struct task_struct *peer_task)
 {
 	if (!ctx->pipe_buf) {
 		ctx->pipe_buf = kvmalloc(2 * SFW_PIPE_CHUNK, GFP_KERNEL);
 		if (!ctx->pipe_buf)
 			return -ENOMEM;
 	}
+	if (ctx->remote_peer)
+		taint_client_remote(ctx, peer_task);
 	ctx->auth_policy_gen = pressure_get_policy_gen();
 	ctx->auth_prov = peek_sender_live_prov(ctx, NULL);
 	sfw_register_token(ctx);
@@ -774,21 +908,21 @@ static int sfw_reverify_stream_dir(struct sfw_conn_ctx *ctx, u32 dir,
 
 	if (cur_gen == ctx->auth_policy_gen &&
 	    live_prov == ctx->auth_prov &&
-	    (spid == 0 || spid == ctx->last_sender_pid) &&
+	    (dir == SFW_DIR_RECV || (spid > 0 && spid == ctx->last_sender_pid)) &&
 	    ctx->principal.session_priv_id == 0)
 		return 0;
 
 	resolve_sender_task_cred(ctx, sender_pid, &peer_task, &req_cred);
 	if (ctx->family == AF_INET6)
-		err = pressure_sfw_authorize6(peer_task, req_cred, dir,
-					      &ctx->bound_or_peer_ip6,
-					      ctx->bound_or_peer_port,
-					      ctx->ifname, ctx->token);
+		err = authorize_sfw_v6(peer_task, req_cred, dir,
+				       &ctx->bound_or_peer_ip6,
+				       ctx->bound_or_peer_port,
+				       ctx->ifname, ctx->token);
 	else
-		err = pressure_sfw_authorize(peer_task, req_cred, dir,
-					     ctx->bound_or_peer_ip,
-					     ctx->bound_or_peer_port,
-					     ctx->ifname, ctx->token);
+		err = authorize_sfw_v4(peer_task, req_cred, dir,
+				       ctx->bound_or_peer_ip,
+				       ctx->bound_or_peer_port,
+				       ctx->ifname, ctx->token);
 	if (req_cred)
 		put_cred(req_cred);
 	if (peer_task)
@@ -800,6 +934,51 @@ static int sfw_reverify_stream_dir(struct sfw_conn_ctx *ctx, u32 dir,
 		if (spid > 0)
 			ctx->last_sender_pid = spid;
 	}
+	return err;
+}
+
+static int apply_sfw_setsockopt(struct sock *sk, u16 opt, int val)
+{
+	int err = 0;
+
+	if (!sk)
+		return -EBADF;
+	lock_sock(sk);
+	switch (opt) {
+	case SFW_SOCKOPT_REUSEADDR:
+		if (inet_sk(sk)->inet_num != 0)
+			err = -EINVAL;
+		else if (val)
+			sock_set_reuseaddr(sk);
+		break;
+	case SFW_SOCKOPT_REUSEPORT:
+		if (inet_sk(sk)->inet_num != 0)
+			err = -EINVAL;
+		else if (val)
+			sock_set_reuseport(sk);
+		break;
+	case SFW_SOCKOPT_KEEPALIVE:
+		if (val)
+			sock_set_keepalive(sk);
+		break;
+	case SFW_SOCKOPT_BROADCAST:
+		sock_valbool_flag(sk, SOCK_BROADCAST, val != 0);
+		break;
+	case SFW_SOCKOPT_TCP_NODELAY:
+		if (sk_is_tcp(sk) && val)
+			tcp_sock_set_nodelay(sk);
+		break;
+	case SFW_SOCKOPT_IPV6_V6ONLY:
+		if (sk->sk_family != AF_INET6 || inet_sk(sk)->inet_num != 0)
+			err = -EINVAL;
+		else
+			sk->sk_ipv6only = val ? 1 : 0;
+		break;
+	default:
+		err = -ENOPROTOOPT;
+		break;
+	}
+	release_sock(sk);
 	return err;
 }
 
@@ -819,6 +998,11 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 	mutex_lock_nested(&tctx->io_lock, SINGLE_DEPTH_NESTING);
 	if (tctx->dead || !tctx->ip_sock) {
 		resp->status = -EBADF;
+		goto out_unlock;
+	}
+
+	if (!req_cred) {
+		resp->status = -EACCES;
 		goto out_unlock;
 	}
 
@@ -843,10 +1027,18 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 
 			memcpy(&addr6, req->ipv6_addr, 16);
 			sin6.sin6_addr = addr6;
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_BIND, &addr6,
-						      hport, req->ifname,
-						      tctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_BIND, &addr6,
+					       hport, req->ifname,
+					       tctx->token);
+			if (err == 0 && ipv6_addr_any(&addr6) &&
+			    tctx->ip_sock->sk &&
+			    !ipv6_only_sock(tctx->ip_sock->sk))
+				err = authorize_sfw_v4(peer_task, req_cred,
+						       SFW_DIR_BIND,
+						       htonl(INADDR_ANY),
+						       hport, req->ifname,
+						       tctx->token);
 			if (err == 0)
 				err = validate_and_bind_dev(tctx->ip_sock,
 							    AF_INET6, 0, &addr6,
@@ -871,10 +1063,10 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 				.sin_port = req->port,
 			};
 
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_BIND,
-						     req->ipv4_addr, hport,
-						     req->ifname, tctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_BIND,
+					       req->ipv4_addr, hport,
+					       req->ifname, tctx->token);
 			if (err == 0)
 				err = validate_and_bind_dev(tctx->ip_sock,
 							    AF_INET,
@@ -908,13 +1100,15 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 			struct sockaddr_in6 sin6 = { .sin6_family = AF_INET6 };
 
 			memcpy(&dst6, req->ipv6_addr, 16);
+			canonicalize_dst_v6(&dst6);
 			sfw_apply_broker_dnat6(&dst6, &req->port, req->ifname);
+			canonicalize_dst_v6(&dst6);
 			sin6.sin6_addr = dst6;
 			sin6.sin6_port = req->port;
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_CONNECT, &dst6,
-						      ntohs(req->port),
-						      req->ifname, tctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_CONNECT, &dst6,
+					       ntohs(req->port),
+					       req->ifname, tctx->token);
 			if (err == 0)
 				err = validate_and_bind_dev(tctx->ip_sock,
 							    AF_INET6, 0, &dst6,
@@ -924,25 +1118,29 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 						     (struct sockaddr_unsized *)&sin6,
 						     sizeof(sin6), O_NONBLOCK);
 			if (err == 0) {
+				bool rem = !(ipv6_addr_loopback(&dst6) ||
+					     ipv6_addr_v4mapped_loopback(&dst6));
+
 				tctx->bound_or_peer_ip6 = dst6;
 				tctx->bound_or_peer_port = ntohs(req->port);
 				strscpy(tctx->ifname, req->ifname,
 					sizeof(tctx->ifname));
-				tctx->remote_peer = !(ipv6_addr_loopback(&dst6) ||
-						      ipv6_addr_v4mapped_loopback(&dst6));
+				tctx->remote_peer = tctx->remote_peer || rem;
 			}
 		} else {
 			struct sockaddr_in sin = { .sin_family = AF_INET };
 
+			canonicalize_dst_v4(&req->ipv4_addr);
 			sfw_apply_broker_dnat(&req->ipv4_addr, &req->port,
 					      req->ifname);
+			canonicalize_dst_v4(&req->ipv4_addr);
 			sin.sin_addr.s_addr = req->ipv4_addr;
 			sin.sin_port = req->port;
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_CONNECT,
-						     req->ipv4_addr,
-						     ntohs(req->port),
-						     req->ifname, tctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_CONNECT,
+					       req->ipv4_addr,
+					       ntohs(req->port),
+					       req->ifname, tctx->token);
 			if (err == 0)
 				err = validate_and_bind_dev(tctx->ip_sock,
 							    AF_INET,
@@ -954,11 +1152,13 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 						     (struct sockaddr_unsized *)&sin,
 						     sizeof(sin), O_NONBLOCK);
 			if (err == 0) {
+				bool rem = !ipv4_is_loopback(req->ipv4_addr);
+
 				tctx->bound_or_peer_ip = req->ipv4_addr;
 				tctx->bound_or_peer_port = ntohs(req->port);
 				strscpy(tctx->ifname, req->ifname,
 					sizeof(tctx->ifname));
-				tctx->remote_peer = !ipv4_is_loopback(req->ipv4_addr);
+				tctx->remote_peer = tctx->remote_peer || rem;
 			}
 		}
 		resp->status = err;
@@ -966,9 +1166,7 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 	}
 	case SFW_OP_SEND: {
 		struct msghdr msg = {
-			.msg_flags = MSG_NOSIGNAL |
-				((req->flags & SFW_FLAG_NONBLOCK) ?
-				 MSG_DONTWAIT : 0),
+			.msg_flags = MSG_NOSIGNAL | MSG_DONTWAIT,
 		};
 		struct kvec iov = {
 			.iov_base = (void *)req_payload,
@@ -976,18 +1174,17 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 		};
 
 		if (tctx->family == AF_INET6)
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_SEND,
-						      &tctx->bound_or_peer_ip6,
-						      tctx->bound_or_peer_port,
-						      tctx->ifname,
-						      tctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_SEND,
+					       &tctx->bound_or_peer_ip6,
+					       tctx->bound_or_peer_port,
+					       tctx->ifname, tctx->token);
 		else
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_SEND,
-						     tctx->bound_or_peer_ip,
-						     tctx->bound_or_peer_port,
-						     tctx->ifname, tctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_SEND,
+					       tctx->bound_or_peer_ip,
+					       tctx->bound_or_peer_port,
+					       tctx->ifname, tctx->token);
 		if (err < 0) {
 			resp->status = err;
 			break;
@@ -1000,9 +1197,7 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 		struct sockaddr_in sin = { .sin_family = AF_INET };
 		struct sockaddr_in6 sin6 = { .sin6_family = AF_INET6 };
 		struct msghdr msg = {
-			.msg_flags = MSG_NOSIGNAL |
-				((req->flags & SFW_FLAG_NONBLOCK) ?
-				 MSG_DONTWAIT : 0),
+			.msg_flags = MSG_NOSIGNAL | MSG_DONTWAIT,
 		};
 		struct kvec iov = {
 			.iov_base = (void *)req_payload,
@@ -1016,11 +1211,13 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 			struct in6_addr dst6;
 
 			memcpy(&dst6, req->ipv6_addr, 16);
+			canonicalize_dst_v6(&dst6);
 			sfw_apply_broker_dnat6(&dst6, &req->port, eff_if);
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_SEND, &dst6,
-						      ntohs(req->port),
-						      eff_if, tctx->token);
+			canonicalize_dst_v6(&dst6);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_SEND, &dst6,
+					       ntohs(req->port),
+					       eff_if, tctx->token);
 			if (err == 0 && req->ifname[0])
 				err = validate_and_bind_dev(tctx->ip_sock,
 							    AF_INET6, 0, &dst6,
@@ -1034,13 +1231,15 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 			msg.msg_name = &sin6;
 			msg.msg_namelen = sizeof(sin6);
 		} else {
+			canonicalize_dst_v4(&req->ipv4_addr);
 			sfw_apply_broker_dnat(&req->ipv4_addr, &req->port,
 					      eff_if);
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_SEND,
-						     req->ipv4_addr,
-						     ntohs(req->port),
-						     eff_if, tctx->token);
+			canonicalize_dst_v4(&req->ipv4_addr);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_SEND,
+					       req->ipv4_addr,
+					       ntohs(req->port),
+					       eff_if, tctx->token);
 			if (err == 0 && req->ifname[0])
 				err = validate_and_bind_dev(tctx->ip_sock,
 							    AF_INET,
@@ -1087,45 +1286,11 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 		resp->status = 0;
 		break;
 	}
-	case SFW_OP_SETSOCKOPT: {
-		struct sock *sk = tctx->ip_sock->sk;
-		int val = (int)req->payload_len;
-
-		if (!sk) {
-			resp->status = -EBADF;
-			break;
-		}
-		resp->status = 0;
-		switch (req->proto) {
-		case SFW_SOCKOPT_REUSEADDR:
-			if (val)
-				sock_set_reuseaddr(sk);
-			break;
-		case SFW_SOCKOPT_REUSEPORT:
-			if (val)
-				sock_set_reuseport(sk);
-			break;
-		case SFW_SOCKOPT_KEEPALIVE:
-			if (val)
-				sock_set_keepalive(sk);
-			break;
-		case SFW_SOCKOPT_BROADCAST:
-			sock_valbool_flag(sk, SOCK_BROADCAST, val != 0);
-			break;
-		case SFW_SOCKOPT_TCP_NODELAY:
-			if (sk_is_tcp(sk) && val)
-				tcp_sock_set_nodelay(sk);
-			break;
-		case SFW_SOCKOPT_IPV6_V6ONLY:
-			if (sk->sk_family == AF_INET6)
-				sk->sk_ipv6only = val ? 1 : 0;
-			break;
-		default:
-			resp->status = -ENOPROTOOPT;
-			break;
-		}
+	case SFW_OP_SETSOCKOPT:
+		resp->status = apply_sfw_setsockopt(tctx->ip_sock->sk,
+						    req->proto,
+						    (int)req->payload_len);
 		break;
-	}
 	case SFW_OP_GETSOCKOPT: {
 		struct sock *sk = tctx->ip_sock->sk;
 
@@ -1194,6 +1359,10 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 
 	req->ifname[sizeof(req->ifname) - 1] = '\0';
 	resolve_sender_task_cred(ctx, sender_pid, &peer_task, &req_cred);
+	if (!req_cred && req->op != SFW_OP_CLOSE) {
+		resp.status = -EACCES;
+		goto send_resp;
+	}
 
 	if (req->flags & SFW_FLAG_CTRL_BY_TOKEN) {
 		struct sfw_conn_ctx *tctx;
@@ -1290,10 +1459,18 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 
 			memcpy(&addr6, req->ipv6_addr, 16);
 			sin6.sin6_addr = addr6;
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_BIND, &addr6,
-						      hport, req->ifname,
-						      ctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_BIND, &addr6,
+					       hport, req->ifname,
+					       ctx->token);
+			if (err == 0 && ipv6_addr_any(&addr6) &&
+			    ctx->ip_sock->sk &&
+			    !ipv6_only_sock(ctx->ip_sock->sk))
+				err = authorize_sfw_v4(peer_task, req_cred,
+						       SFW_DIR_BIND,
+						       htonl(INADDR_ANY),
+						       hport, req->ifname,
+						       ctx->token);
 			if (err < 0) {
 				resp.status = err;
 				break;
@@ -1322,10 +1499,10 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 				.sin_port = req->port,
 			};
 
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_BIND,
-						     req->ipv4_addr, hport,
-						     req->ifname, ctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_BIND,
+					       req->ipv4_addr, hport,
+					       req->ifname, ctx->token);
 			if (err < 0) {
 				resp.status = err;
 				break;
@@ -1427,11 +1604,11 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			struct sockaddr_in6 psin6 = {};
 
 			kernel_getpeername(newsock, (struct sockaddr *)&psin6);
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_RECV,
-						      &psin6.sin6_addr,
-						      ntohs(psin6.sin6_port),
-						      lctx->ifname, ctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_RECV,
+					       &psin6.sin6_addr,
+					       ntohs(psin6.sin6_port),
+					       lctx->ifname, ctx->token);
 			if (err < 0) {
 				sock_release(newsock);
 				kref_put(&lctx->ref, sfw_ctx_release);
@@ -1458,11 +1635,11 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			struct sockaddr_in psin = {};
 
 			kernel_getpeername(newsock, (struct sockaddr *)&psin);
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_RECV,
-						     psin.sin_addr.s_addr,
-						     ntohs(psin.sin_port),
-						     lctx->ifname, ctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_RECV,
+					       psin.sin_addr.s_addr,
+					       ntohs(psin.sin_port),
+					       lctx->ifname, ctx->token);
 			if (err < 0) {
 				sock_release(newsock);
 				kref_put(&lctx->ref, sfw_ctx_release);
@@ -1490,7 +1667,7 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 		sfw_install_sk_hook(ctx, ctx->ip_sock, &ctx->ip_hook);
 		sfw_register_token(ctx);
 		if (req->flags & SFW_FLAG_STREAM_PIPE) {
-			err = sfw_enter_stream_pipe_prep(ctx);
+			err = sfw_enter_stream_pipe_prep(ctx, peer_task);
 			if (err < 0) {
 				resp.status = err;
 				break;
@@ -1524,7 +1701,8 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 				resp.handle_token = ctx->token;
 				if ((req->flags & SFW_FLAG_STREAM_PIPE) &&
 				    ctx->sock_type == SOCK_STREAM) {
-					err = sfw_enter_stream_pipe_prep(ctx);
+					err = sfw_enter_stream_pipe_prep(
+						ctx, peer_task);
 					if (err < 0)
 						resp.status = err;
 					else
@@ -1551,7 +1729,9 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			struct sockaddr_in6 sin6 = { .sin6_family = AF_INET6 };
 
 			memcpy(&dst6, req->ipv6_addr, 16);
+			canonicalize_dst_v6(&dst6);
 			sfw_apply_broker_dnat6(&dst6, &req->port, req->ifname);
+			canonicalize_dst_v6(&dst6);
 			sin6.sin6_addr = dst6;
 			sin6.sin6_port = req->port;
 			if (!ctx->ip_sock) {
@@ -1569,27 +1749,30 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 						    &ctx->ip_hook);
 				sfw_register_token(ctx);
 			}
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_CONNECT, &dst6,
-						      ntohs(req->port),
-						      req->ifname, ctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_CONNECT, &dst6,
+					       ntohs(req->port),
+					       req->ifname, ctx->token);
 			if (err < 0) {
 				resp.status = err;
 				break;
 			}
 			err = validate_and_bind_dev(ctx->ip_sock, AF_INET6, 0,
 						    &dst6, req->ifname, false);
-			if (err == 0) {
+			if (err == 0)
+				err = kernel_connect(ctx->ip_sock,
+						     (struct sockaddr_unsized *)&sin6,
+						     sizeof(sin6), O_NONBLOCK);
+			if (err == 0 || err == -EINPROGRESS) {
+				bool rem = !(ipv6_addr_loopback(&dst6) ||
+					     ipv6_addr_v4mapped_loopback(&dst6));
+
 				ctx->family = AF_INET6;
 				ctx->bound_or_peer_ip6 = dst6;
 				ctx->bound_or_peer_port = ntohs(req->port);
 				strscpy(ctx->ifname, req->ifname,
 					sizeof(ctx->ifname));
-				ctx->remote_peer = !(ipv6_addr_loopback(&dst6) ||
-						     ipv6_addr_v4mapped_loopback(&dst6));
-				err = kernel_connect(ctx->ip_sock,
-						     (struct sockaddr_unsized *)&sin6,
-						     sizeof(sin6), O_NONBLOCK);
+				ctx->remote_peer = ctx->remote_peer || rem;
 			}
 			if (err == -EINPROGRESS &&
 			    !(req->flags & SFW_FLAG_NONBLOCK)) {
@@ -1602,7 +1785,8 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 				resp.handle_token = ctx->token;
 				if ((req->flags & SFW_FLAG_STREAM_PIPE) &&
 				    ctx->sock_type == SOCK_STREAM) {
-					err = sfw_enter_stream_pipe_prep(ctx);
+					err = sfw_enter_stream_pipe_prep(
+						ctx, peer_task);
 					if (err == 0)
 						next_mode = SFW_MODE_STREAM_PIPE;
 				}
@@ -1611,8 +1795,10 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 		} else {
 			struct sockaddr_in sin = { .sin_family = AF_INET };
 
+			canonicalize_dst_v4(&req->ipv4_addr);
 			sfw_apply_broker_dnat(&req->ipv4_addr, &req->port,
 					      req->ifname);
+			canonicalize_dst_v4(&req->ipv4_addr);
 			sin.sin_addr.s_addr = req->ipv4_addr;
 			sin.sin_port = req->port;
 			if (!ctx->ip_sock) {
@@ -1630,11 +1816,11 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 						    &ctx->ip_hook);
 				sfw_register_token(ctx);
 			}
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_CONNECT,
-						     req->ipv4_addr,
-						     ntohs(req->port),
-						     req->ifname, ctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_CONNECT,
+					       req->ipv4_addr,
+					       ntohs(req->port),
+					       req->ifname, ctx->token);
 			if (err < 0) {
 				resp.status = err;
 				break;
@@ -1642,16 +1828,19 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			err = validate_and_bind_dev(ctx->ip_sock, AF_INET,
 						    req->ipv4_addr, NULL,
 						    req->ifname, false);
-			if (err == 0) {
+			if (err == 0)
+				err = kernel_connect(ctx->ip_sock,
+						     (struct sockaddr_unsized *)&sin,
+						     sizeof(sin), O_NONBLOCK);
+			if (err == 0 || err == -EINPROGRESS) {
+				bool rem = !ipv4_is_loopback(req->ipv4_addr);
+
 				ctx->family = AF_INET;
 				ctx->bound_or_peer_ip = req->ipv4_addr;
 				ctx->bound_or_peer_port = ntohs(req->port);
 				strscpy(ctx->ifname, req->ifname,
 					sizeof(ctx->ifname));
-				ctx->remote_peer = !ipv4_is_loopback(req->ipv4_addr);
-				err = kernel_connect(ctx->ip_sock,
-						     (struct sockaddr_unsized *)&sin,
-						     sizeof(sin), O_NONBLOCK);
+				ctx->remote_peer = ctx->remote_peer || rem;
 			}
 			if (err == -EINPROGRESS &&
 			    !(req->flags & SFW_FLAG_NONBLOCK)) {
@@ -1664,7 +1853,8 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 				resp.handle_token = ctx->token;
 				if ((req->flags & SFW_FLAG_STREAM_PIPE) &&
 				    ctx->sock_type == SOCK_STREAM) {
-					err = sfw_enter_stream_pipe_prep(ctx);
+					err = sfw_enter_stream_pipe_prep(
+						ctx, peer_task);
 					if (err == 0)
 						next_mode = SFW_MODE_STREAM_PIPE;
 				}
@@ -1686,17 +1876,17 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			break;
 		}
 		if (ctx->family == AF_INET6)
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_SEND,
-						      &ctx->bound_or_peer_ip6,
-						      ctx->bound_or_peer_port,
-						      ctx->ifname, ctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_SEND,
+					       &ctx->bound_or_peer_ip6,
+					       ctx->bound_or_peer_port,
+					       ctx->ifname, ctx->token);
 		else
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_SEND,
-						     ctx->bound_or_peer_ip,
-						     ctx->bound_or_peer_port,
-						     ctx->ifname, ctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_SEND,
+					       ctx->bound_or_peer_ip,
+					       ctx->bound_or_peer_port,
+					       ctx->ifname, ctx->token);
 		if (err < 0) {
 			resp.status = err;
 			break;
@@ -1715,6 +1905,7 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 		break;
 	}
 	case SFW_OP_RECV: {
+		struct sockaddr_storage pss = {};
 		struct msghdr msg = {};
 		u32 cap = min_t(u32, req->payload_len, SFW_MAX_PAYLOAD);
 		struct kvec iov = { .iov_base = scratch_buf, .iov_len = cap };
@@ -1724,21 +1915,26 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			resp.status = -EBADF;
 			break;
 		}
-		if (ctx->family == AF_INET6)
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_RECV,
-						      &ctx->bound_or_peer_ip6,
-						      ctx->bound_or_peer_port,
-						      ctx->ifname, ctx->token);
-		else
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_RECV,
-						     ctx->bound_or_peer_ip,
-						     ctx->bound_or_peer_port,
-						     ctx->ifname, ctx->token);
-		if (err < 0) {
-			resp.status = err;
-			break;
+		if (ctx->sock_type == SOCK_DGRAM) {
+			msg.msg_name = &pss;
+			msg.msg_namelen = sizeof(pss);
+		} else {
+			if (ctx->family == AF_INET6)
+				err = authorize_sfw_v6(peer_task, req_cred,
+						       SFW_DIR_RECV,
+						       &ctx->bound_or_peer_ip6,
+						       ctx->bound_or_peer_port,
+						       ctx->ifname, ctx->token);
+			else
+				err = authorize_sfw_v4(peer_task, req_cred,
+						       SFW_DIR_RECV,
+						       ctx->bound_or_peer_ip,
+						       ctx->bound_or_peer_port,
+						       ctx->ifname, ctx->token);
+			if (err < 0) {
+				resp.status = err;
+				break;
+			}
 		}
 		rlen = kernel_recvmsg(ctx->ip_sock, &msg, &iov, 1, cap,
 				      MSG_DONTWAIT);
@@ -1750,9 +1946,46 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			stayed_pending = true;
 			goto out_pending;
 		}
+		if (rlen >= 0 && ctx->sock_type == SOCK_DGRAM) {
+			if (pss.ss_family == AF_INET6) {
+				struct sockaddr_in6 *s6 =
+					(struct sockaddr_in6 *)&pss;
+
+				err = authorize_sfw_v6(peer_task, req_cred,
+						       SFW_DIR_RECV,
+						       &s6->sin6_addr,
+						       ntohs(s6->sin6_port),
+						       ctx->ifname, ctx->token);
+				if (err < 0) {
+					resp.status = err;
+					break;
+				}
+				if (!(ipv6_addr_loopback(&s6->sin6_addr) ||
+				      ipv6_addr_v4mapped_loopback(&s6->sin6_addr))) {
+					ctx->remote_peer = true;
+					taint_client_remote(ctx, peer_task);
+				}
+			} else {
+				struct sockaddr_in *s4 =
+					(struct sockaddr_in *)&pss;
+
+				err = authorize_sfw_v4(peer_task, req_cred,
+						       SFW_DIR_RECV,
+						       s4->sin_addr.s_addr,
+						       ntohs(s4->sin_port),
+						       ctx->ifname, ctx->token);
+				if (err < 0) {
+					resp.status = err;
+					break;
+				}
+				if (!ipv4_is_loopback(s4->sin_addr.s_addr)) {
+					ctx->remote_peer = true;
+					taint_client_remote(ctx, peer_task);
+				}
+			}
+		}
 		if (rlen > 0) {
-			if (ctx->remote_peer ||
-			    (req->flags & SFW_FLAG_REMOTE_TAINT))
+			if (ctx->remote_peer)
 				taint_client_remote(ctx, peer_task);
 			resp.status = rlen;
 			resp.payload_len = (u32)rlen;
@@ -1767,9 +2000,7 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 		struct sockaddr_in sin = { .sin_family = AF_INET };
 		struct sockaddr_in6 sin6 = { .sin6_family = AF_INET6 };
 		struct msghdr msg = {
-			.msg_flags = MSG_NOSIGNAL |
-				((req->flags & SFW_FLAG_NONBLOCK) ?
-				 MSG_DONTWAIT : 0),
+			.msg_flags = MSG_NOSIGNAL | MSG_DONTWAIT,
 		};
 		struct kvec iov = {
 			.iov_base = (void *)req_payload,
@@ -1778,6 +2009,7 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 		u16 fam = (req->family == AF_INET6 ||
 			   ctx->family == AF_INET6) ? AF_INET6 : AF_INET;
 		const char *eff_if = req->ifname[0] ? req->ifname : ctx->ifname;
+		int rlen;
 
 		if (!ctx->ip_sock) {
 			resp.status = -EBADF;
@@ -1787,11 +2019,13 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			struct in6_addr dst6;
 
 			memcpy(&dst6, req->ipv6_addr, 16);
+			canonicalize_dst_v6(&dst6);
 			sfw_apply_broker_dnat6(&dst6, &req->port, eff_if);
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_SEND, &dst6,
-						      ntohs(req->port),
-						      eff_if, ctx->token);
+			canonicalize_dst_v6(&dst6);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_SEND, &dst6,
+					       ntohs(req->port),
+					       eff_if, ctx->token);
 			if (err == 0 && req->ifname[0])
 				err = validate_and_bind_dev(ctx->ip_sock,
 							    AF_INET6, 0, &dst6,
@@ -1805,13 +2039,15 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			msg.msg_name = &sin6;
 			msg.msg_namelen = sizeof(sin6);
 		} else {
+			canonicalize_dst_v4(&req->ipv4_addr);
 			sfw_apply_broker_dnat(&req->ipv4_addr, &req->port,
 					      eff_if);
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_SEND,
-						     req->ipv4_addr,
-						     ntohs(req->port),
-						     eff_if, ctx->token);
+			canonicalize_dst_v4(&req->ipv4_addr);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_SEND,
+					       req->ipv4_addr,
+					       ntohs(req->port),
+					       eff_if, ctx->token);
 			if (err == 0 && req->ifname[0])
 				err = validate_and_bind_dev(ctx->ip_sock,
 							    AF_INET,
@@ -1827,8 +2063,17 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 			msg.msg_name = &sin;
 			msg.msg_namelen = sizeof(sin);
 		}
-		resp.status = kernel_sendmsg(ctx->ip_sock, &msg, &iov, 1,
-					     req->payload_len);
+		rlen = kernel_sendmsg(ctx->ip_sock, &msg, &iov, 1,
+				      req->payload_len);
+		if (rlen == -EAGAIN && !(req->flags & SFW_FLAG_NONBLOCK)) {
+			if (sfw_unix_peer_dead(ctx->unix_sock)) {
+				ctx->dead = true;
+				break;
+			}
+			stayed_pending = true;
+			goto out_pending;
+		}
+		resp.status = rlen;
 		break;
 	}
 	case SFW_OP_RECVFROM: {
@@ -1862,35 +2107,39 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 		if (pss.ss_family == AF_INET6) {
 			struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&pss;
 
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_RECV,
-						      &s6->sin6_addr,
-						      ntohs(s6->sin6_port),
-						      ctx->ifname, ctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_RECV,
+					       &s6->sin6_addr,
+					       ntohs(s6->sin6_port),
+					       ctx->ifname, ctx->token);
 			if (err < 0) {
 				resp.status = err;
 				break;
 			}
 			if (!(ipv6_addr_loopback(&s6->sin6_addr) ||
-			      ipv6_addr_v4mapped_loopback(&s6->sin6_addr)))
+			      ipv6_addr_v4mapped_loopback(&s6->sin6_addr))) {
+				ctx->remote_peer = true;
 				taint_client_remote(ctx, peer_task);
+			}
 			resp.family = AF_INET6;
 			memcpy(resp.peer_addr6, &s6->sin6_addr, 16);
 			resp.peer_port = s6->sin6_port;
 		} else {
 			struct sockaddr_in *s4 = (struct sockaddr_in *)&pss;
 
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_RECV,
-						     s4->sin_addr.s_addr,
-						     ntohs(s4->sin_port),
-						     ctx->ifname, ctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_RECV,
+					       s4->sin_addr.s_addr,
+					       ntohs(s4->sin_port),
+					       ctx->ifname, ctx->token);
 			if (err < 0) {
 				resp.status = err;
 				break;
 			}
-			if (!ipv4_is_loopback(s4->sin_addr.s_addr))
+			if (!ipv4_is_loopback(s4->sin_addr.s_addr)) {
+				ctx->remote_peer = true;
 				taint_client_remote(ctx, peer_task);
+			}
 			resp.family = AF_INET;
 			resp.peer_addr = s4->sin_addr.s_addr;
 			resp.peer_port = s4->sin_port;
@@ -1945,46 +2194,15 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 		resp.status = 0;
 		break;
 	}
-	case SFW_OP_SETSOCKOPT: {
-		struct sock *sk;
-		int val = (int)req->payload_len;
-
+	case SFW_OP_SETSOCKOPT:
 		if (!ctx->ip_sock || !ctx->ip_sock->sk) {
 			resp.status = -EBADF;
 			break;
 		}
-		sk = ctx->ip_sock->sk;
-		resp.status = 0;
-		switch (req->proto) {
-		case SFW_SOCKOPT_REUSEADDR:
-			if (val)
-				sock_set_reuseaddr(sk);
-			break;
-		case SFW_SOCKOPT_REUSEPORT:
-			if (val)
-				sock_set_reuseport(sk);
-			break;
-		case SFW_SOCKOPT_KEEPALIVE:
-			if (val)
-				sock_set_keepalive(sk);
-			break;
-		case SFW_SOCKOPT_BROADCAST:
-			sock_valbool_flag(sk, SOCK_BROADCAST, val != 0);
-			break;
-		case SFW_SOCKOPT_TCP_NODELAY:
-			if (sk_is_tcp(sk) && val)
-				tcp_sock_set_nodelay(sk);
-			break;
-		case SFW_SOCKOPT_IPV6_V6ONLY:
-			if (sk->sk_family == AF_INET6)
-				sk->sk_ipv6only = val ? 1 : 0;
-			break;
-		default:
-			resp.status = -ENOPROTOOPT;
-			break;
-		}
+		resp.status = apply_sfw_setsockopt(ctx->ip_sock->sk,
+						   req->proto,
+						   (int)req->payload_len);
 		break;
-	}
 	case SFW_OP_GETSOCKOPT: {
 		struct sock *sk;
 
@@ -2430,15 +2648,17 @@ static void sfw_pump_dgram_pipe(struct sfw_conn_ctx *ctx)
 		if (pss.ss_family == AF_INET6) {
 			struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&pss;
 
-			err = pressure_sfw_authorize6(peer_task, req_cred,
-						      SFW_DIR_RECV,
-						      &s6->sin6_addr,
-						      ntohs(s6->sin6_port),
-						      ctx->ifname, ctx->token);
+			err = authorize_sfw_v6(peer_task, req_cred,
+					       SFW_DIR_RECV,
+					       &s6->sin6_addr,
+					       ntohs(s6->sin6_port),
+					       ctx->ifname, ctx->token);
 			if (err == 0) {
 				if (!(ipv6_addr_loopback(&s6->sin6_addr) ||
-				      ipv6_addr_v4mapped_loopback(&s6->sin6_addr)))
+				      ipv6_addr_v4mapped_loopback(&s6->sin6_addr))) {
+					ctx->remote_peer = true;
 					taint_client_remote(ctx, peer_task);
+				}
 				dhdr.family = AF_INET6;
 				memcpy(dhdr.peer_addr6, &s6->sin6_addr, 16);
 				dhdr.peer_port = s6->sin6_port;
@@ -2446,14 +2666,16 @@ static void sfw_pump_dgram_pipe(struct sfw_conn_ctx *ctx)
 		} else {
 			struct sockaddr_in *s4 = (struct sockaddr_in *)&pss;
 
-			err = pressure_sfw_authorize(peer_task, req_cred,
-						     SFW_DIR_RECV,
-						     s4->sin_addr.s_addr,
-						     ntohs(s4->sin_port),
-						     ctx->ifname, ctx->token);
+			err = authorize_sfw_v4(peer_task, req_cred,
+					       SFW_DIR_RECV,
+					       s4->sin_addr.s_addr,
+					       ntohs(s4->sin_port),
+					       ctx->ifname, ctx->token);
 			if (err == 0) {
-				if (!ipv4_is_loopback(s4->sin_addr.s_addr))
+				if (!ipv4_is_loopback(s4->sin_addr.s_addr)) {
+					ctx->remote_peer = true;
 					taint_client_remote(ctx, peer_task);
+				}
 				dhdr.family = AF_INET;
 				dhdr.peer_addr = s4->sin_addr.s_addr;
 				dhdr.peer_port = s4->sin_port;
@@ -2841,6 +3063,9 @@ static void __exit sfw_exit(void)
 	spin_unlock_bh(&conn_table_lock);
 
 	if (sfw_wq) {
+		flush_workqueue(sfw_wq);
+		synchronize_net();
+		synchronize_rcu();
 		flush_workqueue(sfw_wq);
 		destroy_workqueue(sfw_wq);
 		sfw_wq = NULL;

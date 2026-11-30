@@ -2723,6 +2723,10 @@ SYSCALL_DEFINE6(io_uring_enter, unsigned int, fd, u32, to_submit,
 	if (unlikely(flags & ~IORING_ENTER_FLAGS))
 		return -EINVAL;
 
+	ret = security_uring_allowed();
+	if (unlikely(ret))
+		return ret;
+
 	file = io_uring_ctx_get_file(fd, flags & IORING_ENTER_REGISTERED_RING);
 	if (IS_ERR(file))
 		return PTR_ERR(file);

@@ -130,7 +130,7 @@ static bool tid_fd_mode(struct task_struct *task, unsigned fd, fmode_t *mode)
 {
 	struct file *file;
 
-	file = fget_task(task, fd);
+	file = fget_task_raw_slot(task, fd);
 	if (file) {
 		*mode = file->f_mode;
 		fput(file);
@@ -170,7 +170,8 @@ static int tid_fd_revalidate(struct inode *dir, const struct qstr *name,
 
 	if (task) {
 		fmode_t f_mode;
-		if (tid_fd_mode(task, fd, &f_mode)) {
+		if (security_proc_fd_access(task) == 0 &&
+		    tid_fd_mode(task, fd, &f_mode)) {
 			tid_fd_update_inode(task, inode, f_mode);
 			put_task_struct(task);
 			return 1;
@@ -196,7 +197,7 @@ static int proc_fd_link(struct dentry *dentry, struct path *path,
 	if (ret)
 		return ret;
 	ret = -ENOENT;
-	fd_file = fget_task(task, fd);
+	fd_file = fget_task_raw_slot(task, fd);
 	if (fd_file) {
 		*path = fd_file->f_path;
 		path_get(&fd_file->f_path);
@@ -246,6 +247,8 @@ static struct dentry *proc_lookupfd_common(struct inode *dir,
 
 	if (!task)
 		goto out_no_task;
+	if (security_proc_fd_access(task))
+		goto out;
 	if (data.fd == ~0U)
 		goto out;
 	if (!tid_fd_mode(task, data.fd, &data.mode))

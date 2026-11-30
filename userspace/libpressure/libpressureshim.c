@@ -33,10 +33,15 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
 
 #include "../../include/uapi/linux/sfw.h"
 #include "libpressuresock.h"
@@ -69,6 +74,9 @@ struct shim_entry {
 };
 
 static struct shim_entry g_table[SHIM_TABLE_SIZE];
+static struct shim_entry g_compact_scratch[SHIM_TABLE_SIZE];
+static uint32_t g_active_cnt;
+static uint32_t g_tombstone_cnt;
 static uint32_t g_fd_mask;
 static uint64_t g_tok_mask;
 static pthread_rwlock_t g_rwlock = PTHREAD_RWLOCK_INITIALIZER;
@@ -79,6 +87,24 @@ static pid_t g_ctrl_pid = -1;
 
 static __thread int g_in_shim;
 
+static void shim_atfork_prepare(void)
+{
+	pthread_mutex_lock(&g_ctrl_lock);
+	pthread_rwlock_wrlock(&g_rwlock);
+}
+
+static void shim_atfork_parent(void)
+{
+	pthread_rwlock_unlock(&g_rwlock);
+	pthread_mutex_unlock(&g_ctrl_lock);
+}
+
+static void shim_atfork_child(void)
+{
+	pthread_rwlock_unlock(&g_rwlock);
+	pthread_mutex_unlock(&g_ctrl_lock);
+}
+
 __attribute__((constructor))
 static void init_shim_masks(void)
 {
@@ -86,11 +112,41 @@ static void init_shim_masks(void)
 		g_fd_mask = 0xa5a55a5aU ^ (uint32_t)getpid();
 	if (getrandom(&g_tok_mask, sizeof(g_tok_mask), 0) != sizeof(g_tok_mask))
 		g_tok_mask = 0x9e3779b97f4a7c15ULL ^ (uint64_t)getpid();
+	(void)pthread_atfork(shim_atfork_prepare, shim_atfork_parent,
+			     shim_atfork_child);
 }
 
 static inline uint32_t hash_masked_fd(uint32_t mfd)
 {
 	return (mfd * 2654435761U) >> (32 - SHIM_TABLE_BITS);
+}
+
+static void compact_table_locked(void)
+{
+	uint32_t saved = 0;
+
+	for (uint32_t i = 0; i < SHIM_TABLE_SIZE; i++) {
+		if (g_table[i].state == SLOT_ACTIVE)
+			g_compact_scratch[saved++] = g_table[i];
+	}
+	memset(g_table, 0, sizeof(g_table));
+	g_active_cnt = 0;
+	g_tombstone_cnt = 0;
+
+	for (uint32_t i = 0; i < saved; i++) {
+		uint32_t idx = hash_masked_fd(g_compact_scratch[i].masked_fd);
+
+		for (uint32_t n = 0; n < SHIM_TABLE_SIZE; n++) {
+			struct shim_entry *e = &g_table[(idx + n) & SHIM_TABLE_MASK];
+
+			if (e->state == SLOT_EMPTY) {
+				*e = g_compact_scratch[i];
+				g_active_cnt++;
+				break;
+			}
+		}
+	}
+	memset(g_compact_scratch, 0, saved * sizeof(g_compact_scratch[0]));
 }
 
 static struct shim_entry *find_entry_locked(int fd)
@@ -109,14 +165,20 @@ static struct shim_entry *find_entry_locked(int fd)
 	return NULL;
 }
 
-static void upsert_entry(int fd, uint16_t domain, int sock_type,
+static bool upsert_entry(int fd, uint16_t domain, int sock_type,
 			 uint8_t mode, bool nonblock, uint64_t token)
 {
 	uint32_t target = (uint32_t)fd ^ g_fd_mask;
-	uint32_t idx = hash_masked_fd(target);
+	uint32_t idx;
 	struct shim_entry *first_free = NULL;
+	bool ok = false;
 
 	pthread_rwlock_wrlock(&g_rwlock);
+	if (g_tombstone_cnt > 0 &&
+	    g_active_cnt + g_tombstone_cnt >= (SHIM_TABLE_SIZE * 3U) / 4U)
+		compact_table_locked();
+
+	idx = hash_masked_fd(target);
 	for (uint32_t n = 0; n < SHIM_TABLE_SIZE; n++) {
 		struct shim_entry *e = &g_table[(idx + n) & SHIM_TABLE_MASK];
 
@@ -130,6 +192,12 @@ static void upsert_entry(int fd, uint16_t domain, int sock_type,
 			break;
 	}
 	if (first_free) {
+		if (first_free->state == SLOT_EMPTY)
+			g_active_cnt++;
+		else if (first_free->state == SLOT_TOMBSTONE) {
+			g_tombstone_cnt--;
+			g_active_cnt++;
+		}
 		first_free->state = SLOT_ACTIVE;
 		first_free->mode = mode;
 		first_free->nonblock = nonblock;
@@ -137,8 +205,10 @@ static void upsert_entry(int fd, uint16_t domain, int sock_type,
 		first_free->sock_type = sock_type;
 		first_free->masked_fd = target;
 		first_free->masked_token = token ^ g_tok_mask;
+		ok = true;
 	}
 	pthread_rwlock_unlock(&g_rwlock);
+	return ok;
 }
 
 static bool lookup_shim_full(int fd, uint8_t *mode_out, bool *nb_out,
@@ -167,28 +237,51 @@ static bool lookup_shim_full(int fd, uint8_t *mode_out, bool *nb_out,
 	return ok;
 }
 
-static bool remove_entry(int fd, uint8_t *mode_out)
+static bool remove_entry(int fd, uint8_t *mode_out, bool *shared_tok_out)
 {
 	bool ok = false;
+	bool shared = false;
 
 	pthread_rwlock_wrlock(&g_rwlock);
 	struct shim_entry *e = find_entry_locked(fd);
 
 	if (e) {
+		uint64_t mtok = e->masked_token;
+
 		if (mode_out)
 			*mode_out = e->mode;
 		e->state = SLOT_TOMBSTONE;
 		e->masked_fd = 0;
 		e->masked_token = 0;
+		if (g_active_cnt > 0)
+			g_active_cnt--;
+		g_tombstone_cnt++;
+		if ((mtok ^ g_tok_mask) != 0) {
+			for (uint32_t i = 0; i < SHIM_TABLE_SIZE; i++) {
+				if (g_table[i].state == SLOT_ACTIVE &&
+				    g_table[i].masked_token == mtok) {
+					shared = true;
+					break;
+				}
+			}
+		}
+		if (g_tombstone_cnt >= SHIM_TABLE_SIZE / 2U)
+			compact_table_locked();
 		ok = true;
 	}
 	pthread_rwlock_unlock(&g_rwlock);
+	if (shared_tok_out)
+		*shared_tok_out = shared;
 	return ok;
 }
 
 static int ensure_ctrl_fd_locked(int (*real_close_fn)(int))
 {
+	static int (*real_fcntl)(int, int, ...);
 	pid_t cur = getpid();
+
+	if (!real_fcntl)
+		real_fcntl = dlsym(RTLD_NEXT, "fcntl");
 
 	if (g_ctrl_fd >= 0 && g_ctrl_pid != cur) {
 		/* Inherited across fork(): drop parent's FD without RPC close */
@@ -196,13 +289,32 @@ static int ensure_ctrl_fd_locked(int (*real_close_fn)(int))
 		g_ctrl_fd = -1;
 	}
 	if (g_ctrl_fd < 0) {
+		int raw_cfd;
+
 		g_in_shim++;
-		g_ctrl_fd = pg_open_ctrl_channel();
+		raw_cfd = pg_open_ctrl_channel();
 		g_in_shim--;
-		if (g_ctrl_fd >= 0)
+		if (raw_cfd >= 0) {
+			int hi_cfd = real_fcntl ?
+				     real_fcntl(raw_cfd, F_DUPFD_CLOEXEC, 512) : -1;
+			if (hi_cfd >= 0) {
+				real_close_fn(raw_cfd);
+				g_ctrl_fd = hi_cfd;
+			} else {
+				g_ctrl_fd = raw_cfd;
+			}
 			g_ctrl_pid = cur;
+		}
 	}
 	return g_ctrl_fd;
+}
+
+static void drop_ctrl_if_matching(int fd)
+{
+	pthread_mutex_lock(&g_ctrl_lock);
+	if (g_ctrl_fd >= 0 && g_ctrl_fd == fd)
+		g_ctrl_fd = -1;
+	pthread_mutex_unlock(&g_ctrl_lock);
 }
 
 static void reset_ctrl_fd_locked(int (*real_close_fn)(int))
@@ -355,10 +467,19 @@ int socket(int domain, int type, int protocol)
 				   sfw_fl, &tok);
 		g_in_shim--;
 		if (ufd >= 0) {
+			if (!upsert_entry(ufd, (uint16_t)domain, base_type,
+					  smode, nb, tok)) {
+				g_in_shim++;
+				if (smode == SHIM_MODE_RPC)
+					(void)pg_close(ufd);
+				else
+					get_real_close(ufd);
+				g_in_shim--;
+				errno = EMFILE;
+				return -1;
+			}
 			if (nb && smode == SHIM_MODE_DGRAM_PIPE)
 				set_native_nonblock(ufd, true);
-			upsert_entry(ufd, (uint16_t)domain, base_type, smode,
-				     nb, tok);
 		}
 		return ufd;
 	}
@@ -476,11 +597,15 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 		if (nfd >= 0) {
 			bool child_nb = (flags & SOCK_NONBLOCK) != 0;
 
+			if (!upsert_entry(nfd, peer.ss_family ? peer.ss_family : dom,
+					  SOCK_STREAM, SHIM_MODE_STREAM_PIPE,
+					  child_nb, child_tok)) {
+				get_real_close(nfd);
+				errno = EMFILE;
+				return -1;
+			}
 			if (child_nb)
 				set_native_nonblock(nfd, true);
-			upsert_entry(nfd, peer.ss_family ? peer.ss_family : dom,
-				     SOCK_STREAM, SHIM_MODE_STREAM_PIPE,
-				     child_nb, child_tok);
 			if (addr && addrlen && plen > 0) {
 				socklen_t cp = *addrlen < plen ? *addrlen : plen;
 
@@ -786,6 +911,57 @@ ssize_t recv(int sockfd, void *buf, size_t len, int flags)
 	return real_recv(sockfd, buf, len, flags);
 }
 
+ssize_t read(int fd, void *buf, size_t count)
+{
+	static ssize_t (*real_read)(int, void *, size_t);
+	uint8_t mode;
+
+	if (!real_read)
+		real_read = dlsym(RTLD_NEXT, "read");
+
+	if (!g_in_shim &&
+	    lookup_shim_full(fd, &mode, NULL, NULL, NULL, NULL)) {
+		if (mode == SHIM_MODE_STREAM_PIPE)
+			return real_read(fd, buf, count);
+		return recvfrom(fd, buf, count, 0, NULL, NULL);
+	}
+	return real_read(fd, buf, count);
+}
+
+ssize_t write(int fd, const void *buf, size_t count)
+{
+	static ssize_t (*real_write)(int, const void *, size_t);
+	static ssize_t (*real_send)(int, const void *, size_t, int);
+	uint8_t mode;
+
+	if (!real_write)
+		real_write = dlsym(RTLD_NEXT, "write");
+	if (!real_send)
+		real_send = dlsym(RTLD_NEXT, "send");
+
+	if (!g_in_shim &&
+	    lookup_shim_full(fd, &mode, NULL, NULL, NULL, NULL)) {
+		if (mode == SHIM_MODE_STREAM_PIPE)
+			return real_send(fd, buf, count, MSG_NOSIGNAL);
+		return sendto(fd, buf, count, 0, NULL, 0);
+	}
+	return real_write(fd, buf, count);
+}
+
+static size_t clamp_iov_total(const struct iovec *iov, size_t cnt)
+{
+	size_t total = 0;
+
+	for (size_t i = 0; i < cnt; i++) {
+		size_t chunk = iov[i].iov_len > 65536U ? 65536U : iov[i].iov_len;
+
+		if (total + chunk >= 65536U)
+			return 65536U;
+		total += chunk;
+	}
+	return total;
+}
+
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 {
 	static ssize_t (*real_writev)(int, const struct iovec *, int);
@@ -800,18 +976,14 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 		if (mode == SHIM_MODE_STREAM_PIPE)
 			return real_writev(fd, iov, iovcnt);
 
-		size_t total = 0;
-		for (int i = 0; i < iovcnt; i++)
-			total += iov[i].iov_len;
-		if (total > 65536)
-			total = 65536;
+		size_t total = clamp_iov_total(iov, (size_t)iovcnt);
 		char *flat = malloc(total ? total : 1);
 		if (!flat)
 			return -1;
 		size_t off = 0;
 		for (int i = 0; i < iovcnt && off < total; i++) {
 			size_t n = iov[i].iov_len;
-			if (off + n > total)
+			if (n > total - off)
 				n = total - off;
 			memcpy(flat + off, iov[i].iov_base, n);
 			off += n;
@@ -837,11 +1009,7 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
 		if (mode == SHIM_MODE_STREAM_PIPE)
 			return real_readv(fd, iov, iovcnt);
 
-		size_t total = 0;
-		for (int i = 0; i < iovcnt; i++)
-			total += iov[i].iov_len;
-		if (total > 65536)
-			total = 65536;
+		size_t total = clamp_iov_total(iov, (size_t)iovcnt);
 		char *flat = malloc(total ? total : 1);
 		if (!flat)
 			return -1;
@@ -878,18 +1046,15 @@ ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags)
 			smsg.msg_namelen = 0;
 			return real_sendmsg(sockfd, &smsg, flags | MSG_NOSIGNAL);
 		}
-		size_t total = 0;
-		for (size_t i = 0; i < msg->msg_iovlen; i++)
-			total += msg->msg_iov[i].iov_len;
-		if (total > 65536)
-			total = 65536;
+		size_t total = msg->msg_iov ?
+			       clamp_iov_total(msg->msg_iov, msg->msg_iovlen) : 0;
 		char *flat = malloc(total ? total : 1);
 		if (!flat)
 			return -1;
 		size_t off = 0;
 		for (size_t i = 0; i < msg->msg_iovlen && off < total; i++) {
 			size_t n = msg->msg_iov[i].iov_len;
-			if (off + n > total)
+			if (n > total - off)
 				n = total - off;
 			memcpy(flat + off, msg->msg_iov[i].iov_base, n);
 			off += n;
@@ -916,11 +1081,8 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags)
 		if (mode == SHIM_MODE_STREAM_PIPE && !msg->msg_name)
 			return real_recvmsg(sockfd, msg, flags);
 
-		size_t total = 0;
-		for (size_t i = 0; i < msg->msg_iovlen; i++)
-			total += msg->msg_iov[i].iov_len;
-		if (total > 65536)
-			total = 65536;
+		size_t total = msg->msg_iov ?
+			       clamp_iov_total(msg->msg_iov, msg->msg_iovlen) : 0;
 		char *flat = malloc(total ? total : 1);
 		if (!flat)
 			return -1;
@@ -1110,12 +1272,14 @@ int getsockopt(int sockfd, int level, int optname, void *optval,
 				*optlen = sizeof(int);
 				return 0;
 			}
-			if (optname == SO_ERROR)
+			if (optname == SO_ERROR || optname == SO_SNDBUF ||
+			    optname == SO_RCVBUF)
 				return real_getsockopt(sockfd, SOL_SOCKET,
-						       SO_ERROR, optval,
+						       optname, optval,
 						       optlen);
 		}
-		return 0;
+		errno = ENOPROTOOPT;
+		return -1;
 	}
 	return real_getsockopt(sockfd, level, optname, optval, optlen);
 }
@@ -1204,8 +1368,13 @@ int fcntl(int fd, int cmd, ...)
 		int nfd = real_fcntl(fd, cmd, arg);
 
 		if (nfd >= 0 &&
-		    lookup_shim_full(fd, &mode, &nb, &dom, &stype, &tok))
-			upsert_entry(nfd, dom, stype, mode, nb, tok);
+		    lookup_shim_full(fd, &mode, &nb, &dom, &stype, &tok)) {
+			if (!upsert_entry(nfd, dom, stype, mode, nb, tok)) {
+				get_real_close(nfd);
+				errno = EMFILE;
+				return -1;
+			}
+		}
 		return nfd;
 	}
 
@@ -1226,8 +1395,13 @@ int dup(int oldfd)
 	int nfd = real_dup(oldfd);
 
 	if (nfd >= 0 && !g_in_shim &&
-	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok))
-		upsert_entry(nfd, dom, stype, mode, nb, tok);
+	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok)) {
+		if (!upsert_entry(nfd, dom, stype, mode, nb, tok)) {
+			get_real_close(nfd);
+			errno = EMFILE;
+			return -1;
+		}
+	}
 	return nfd;
 }
 
@@ -1244,13 +1418,20 @@ int dup2(int oldfd, int newfd)
 		real_dup2 = dlsym(RTLD_NEXT, "dup2");
 	if (oldfd == newfd)
 		return real_dup2(oldfd, newfd);
-	if (!g_in_shim)
-		(void)remove_entry(newfd, NULL);
+	if (!g_in_shim) {
+		drop_ctrl_if_matching(newfd);
+		(void)remove_entry(newfd, NULL, NULL);
+	}
 	int nfd = real_dup2(oldfd, newfd);
 
 	if (nfd >= 0 && !g_in_shim &&
-	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok))
-		upsert_entry(nfd, dom, stype, mode, nb, tok);
+	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok)) {
+		if (!upsert_entry(nfd, dom, stype, mode, nb, tok)) {
+			get_real_close(nfd);
+			errno = EMFILE;
+			return -1;
+		}
+	}
 	return nfd;
 }
 
@@ -1265,13 +1446,20 @@ int dup3(int oldfd, int newfd, int flags)
 
 	if (!real_dup3)
 		real_dup3 = dlsym(RTLD_NEXT, "dup3");
-	if (oldfd != newfd && !g_in_shim)
-		(void)remove_entry(newfd, NULL);
+	if (oldfd != newfd && !g_in_shim) {
+		drop_ctrl_if_matching(newfd);
+		(void)remove_entry(newfd, NULL, NULL);
+	}
 	int nfd = real_dup3(oldfd, newfd, flags);
 
 	if (nfd >= 0 && !g_in_shim &&
-	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok))
-		upsert_entry(nfd, dom, stype, mode, nb, tok);
+	    lookup_shim_full(oldfd, &mode, &nb, &dom, &stype, &tok)) {
+		if (!upsert_entry(nfd, dom, stype, mode, nb, tok)) {
+			get_real_close(nfd);
+			errno = EMFILE;
+			return -1;
+		}
+	}
 	return nfd;
 }
 
@@ -1341,9 +1529,13 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 int close(int fd)
 {
 	uint8_t mode = SHIM_MODE_RPC;
+	bool shared_tok = false;
 
-	if (!g_in_shim && remove_entry(fd, &mode)) {
-		if (mode == SHIM_MODE_RPC) {
+	if (!g_in_shim)
+		drop_ctrl_if_matching(fd);
+
+	if (!g_in_shim && remove_entry(fd, &mode, &shared_tok)) {
+		if (mode == SHIM_MODE_RPC && !shared_tok) {
 			int rc;
 
 			g_in_shim++;
@@ -1354,4 +1546,47 @@ int close(int fd)
 		return get_real_close(fd);
 	}
 	return get_real_close(fd);
+}
+
+int close_range(unsigned int first, unsigned int last, int flags)
+{
+	static int (*real_close_range)(unsigned int, unsigned int, int);
+	int rc;
+
+	if (!real_close_range)
+		real_close_range = dlsym(RTLD_NEXT, "close_range");
+
+	if (real_close_range)
+		rc = real_close_range(first, last, flags);
+	else
+		rc = (int)syscall(SYS_close_range, first, last, flags);
+
+	if (rc == 0 && !g_in_shim && !(flags & CLOSE_RANGE_CLOEXEC)) {
+		pthread_mutex_lock(&g_ctrl_lock);
+		if (g_ctrl_fd >= 0 &&
+		    (unsigned int)g_ctrl_fd >= first &&
+		    (unsigned int)g_ctrl_fd <= last)
+			g_ctrl_fd = -1;
+		pthread_mutex_unlock(&g_ctrl_lock);
+
+		pthread_rwlock_wrlock(&g_rwlock);
+		for (uint32_t i = 0; i < SHIM_TABLE_SIZE; i++) {
+			if (g_table[i].state != SLOT_ACTIVE)
+				continue;
+			uint32_t raw_fd = g_table[i].masked_fd ^ g_fd_mask;
+
+			if (raw_fd >= first && raw_fd <= last) {
+				g_table[i].state = SLOT_TOMBSTONE;
+				g_table[i].masked_fd = 0;
+				g_table[i].masked_token = 0;
+				if (g_active_cnt > 0)
+					g_active_cnt--;
+				g_tombstone_cnt++;
+			}
+		}
+		if (g_tombstone_cnt >= SHIM_TABLE_SIZE / 2U)
+			compact_table_locked();
+		pthread_rwlock_unlock(&g_rwlock);
+	}
+	return rc;
 }

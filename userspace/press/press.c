@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <grp.h>
 #include <security/pam_appl.h>
 
 #include "../authd/authd_proto.h"
@@ -37,10 +38,51 @@ static int write_secfs(const char *name, const char *val)
 	return r < 0 ? -errno : 0;
 }
 
+static int send_exact(int fd, const void *buf, size_t len)
+{
+	const char *p = (const char *)buf;
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -errno;
+		}
+		if (n == 0)
+			return -EPIPE;
+		off += (size_t)n;
+	}
+	return 0;
+}
+
+static int recv_exact(int fd, void *buf, size_t len)
+{
+	char *p = (char *)buf;
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = recv(fd, p + off, len - off, 0);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -errno;
+		}
+		if (n == 0)
+			return -EIO;
+		off += (size_t)n;
+	}
+	return 0;
+}
+
 static int authd_rpc(const struct authd_request *req, struct authd_response *resp)
 {
 	struct sockaddr_un sun = { .sun_family = AF_UNIX };
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int rc;
 
 	if (fd < 0)
 		return -errno;
@@ -50,12 +92,14 @@ static int authd_rpc(const struct authd_request *req, struct authd_response *res
 		close(fd);
 		return e;
 	}
-	if (write(fd, req, sizeof(*req)) != (ssize_t)sizeof(*req) ||
-	    read(fd, resp, sizeof(*resp)) != (ssize_t)sizeof(*resp)) {
-		close(fd);
-		return -EIO;
-	}
+	rc = send_exact(fd, req, sizeof(*req));
+	if (rc == 0)
+		rc = recv_exact(fd, resp, sizeof(*resp));
 	close(fd);
+	if (rc < 0)
+		return rc;
+	if (resp->magic != AUTHD_PROTO_MAGIC)
+		return -EPROTO;
 	return resp->status;
 }
 
@@ -497,6 +541,10 @@ static void usage(const char *prog)
 
 int main(int argc, char **argv)
 {
+	if (getuid() != geteuid() || getgid() != getegid()) {
+		fprintf(stderr, "press: setuid/setgid execution is forbidden\n");
+		return 1;
+	}
 	if (argc < 2) {
 		usage(argv[0]);
 		return 1;
@@ -565,6 +613,10 @@ int main(int argc, char **argv)
 			idx++;
 		if (idx >= argc) {
 			usage(argv[0]);
+			return 1;
+		}
+		if ((spoof_tty || ttl_str) && getuid() != 0) {
+			fprintf(stderr, "press login: --spoof-tty and --ttl require root\n");
 			return 1;
 		}
 
@@ -639,7 +691,16 @@ int main(int argc, char **argv)
 				}
 			}
 
-			if (ttl_str && ttl_str[0])
+			unsetenv("LD_PRELOAD");
+			unsetenv("LD_LIBRARY_PATH");
+			unsetenv("LD_AUDIT");
+			unsetenv("OPENSSL_CONF");
+			unsetenv("OPENSSL_MODULES");
+			unsetenv("OPENSSL_ENGINES");
+			unsetenv("GCONV_PATH");
+			unsetenv("LOCPATH");
+			unsetenv("PRESSURE_LOGIN_TTL");
+			if (ttl_str && ttl_str[0] && getuid() == 0)
 				setenv("PRESSURE_LOGIN_TTL", ttl_str, 1);
 
 			if (password_stdin) {
@@ -700,8 +761,10 @@ int main(int argc, char **argv)
 			explicit_bzero(password_input, sizeof(password_input));
 			pam_end(pamh, PAM_SUCCESS);
 
-			/* Drop GID then consume one-time kernel ticket via setresuid(pub_uid)! */
-			if (setresgid(lresp.pub_gid, lresp.pub_gid, lresp.pub_gid) < 0 ||
+			/* Scrub supplementary groups, drop GID, then consume one-time kernel ticket */
+			if ((initgroups(user, lresp.pub_gid) < 0 &&
+			     setgroups(1, &lresp.pub_gid) < 0) ||
+			    setresgid(lresp.pub_gid, lresp.pub_gid, lresp.pub_gid) < 0 ||
 			    setresuid(lresp.pub_uid, lresp.pub_uid, lresp.pub_uid) < 0) {
 				perror("press login: setresuid transition failed");
 				_exit(3);
@@ -735,10 +798,16 @@ int main(int argc, char **argv)
 			}
 		}
 #endif
+		siginfo_t infop = {};
 		int status = 0;
-		while (waitpid(child, &status, 0) < 0 && errno == EINTR)
-			;
 
+		/*
+		 * Hold child as an unreaped zombie via WNOWAIT while revoking
+		 * its session so its PID cannot be recycled before release_pid.
+		 */
+		while (waitid(P_PID, (id_t)child, &infop, WEXITED | WNOWAIT) < 0 &&
+		       errno == EINTR)
+			;
 
 		/* Release TTY max_sessions lock & revoke session in kernel on logout */
 		struct authd_request out_req = {
@@ -748,6 +817,9 @@ int main(int argc, char **argv)
 		};
 		struct authd_response out_resp = {};
 		(void)authd_rpc(&out_req, &out_resp);
+
+		while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+			;
 		if (hook > 0)
 			while (waitpid(hook, NULL, 0) < 0 && errno == EINTR)
 				;
@@ -791,7 +863,8 @@ int main(int argc, char **argv)
 				dname, rc);
 			return 1;
 		}
-		if (setresgid(resp.pub_gid, resp.pub_gid, resp.pub_gid) < 0 ||
+		if (setgroups(1, &resp.pub_gid) < 0 ||
+		    setresgid(resp.pub_gid, resp.pub_gid, resp.pub_gid) < 0 ||
 		    setresuid(resp.pub_uid, resp.pub_uid, resp.pub_uid) < 0) {
 			perror("press start-daemon: setresuid failed");
 			return 1;
@@ -843,6 +916,11 @@ int main(int argc, char **argv)
 		}
 		if (idx >= argc) {
 			usage(argv[0]);
+			return 1;
+		}
+		if ((strcmp(origin, "local") != 0 && strcmp(origin, "remote") != 0) ||
+		    !auto_label_valid(label, "subj:")) {
+			fprintf(stderr, "press exec: invalid origin or label\n");
 			return 1;
 		}
 		char cmd[128];

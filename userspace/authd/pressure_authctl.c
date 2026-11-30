@@ -3,10 +3,12 @@
  * pressure-authctl: User, Daemon, Password & Label CLI for pressure-authd
  */
 
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "authd_proto.h"
@@ -14,7 +16,8 @@
 static int authd_rpc(const struct authd_request *req, struct authd_response *resp)
 {
 	struct sockaddr_un sun = { .sun_family = AF_UNIX };
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	size_t off = 0;
 
 	if (fd < 0)
 		return -1;
@@ -23,12 +26,41 @@ static int authd_rpc(const struct authd_request *req, struct authd_response *res
 		close(fd);
 		return -1;
 	}
-	if (write(fd, req, sizeof(*req)) != (ssize_t)sizeof(*req) ||
-	    read(fd, resp, sizeof(*resp)) != (ssize_t)sizeof(*resp)) {
-		close(fd);
-		return -1;
+	while (off < sizeof(*req)) {
+		ssize_t n = send(fd, (const char *)req + off,
+				 sizeof(*req) - off, MSG_NOSIGNAL);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		if (n == 0) {
+			close(fd);
+			return -1;
+		}
+		off += (size_t)n;
+	}
+	off = 0;
+	while (off < sizeof(*resp)) {
+		ssize_t n = recv(fd, (char *)resp + off, sizeof(*resp) - off, 0);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		if (n == 0) {
+			close(fd);
+			return -1;
+		}
+		off += (size_t)n;
 	}
 	close(fd);
+	if (resp->magic != AUTHD_PROTO_MAGIC)
+		return -1;
 	return resp->status;
 }
 
@@ -109,15 +141,28 @@ int main(int argc, char **argv)
 			if (read_password_stdin(req.password, sizeof(req.password)) < 0)
 				return 1;
 		} else {
-			if (strcmp(argv[idx], "-") != 0)
+			if (strcmp(argv[idx], "-") != 0) {
+				if (strlen(argv[idx]) >= sizeof(req.password)) {
+					fprintf(stderr, "Password exceeds maximum length\n");
+					return 1;
+				}
 				snprintf(req.password, sizeof(req.password), "%s", argv[idx]);
+			}
 			idx++;
 		}
 		while (idx + 1 < argc) {
 			if (strcmp(argv[idx], "--label") == 0) {
+				if (strlen(argv[idx + 1]) >= sizeof(req.label)) {
+					fprintf(stderr, "Label exceeds maximum length\n");
+					return 1;
+				}
 				snprintf(req.label, sizeof(req.label), "%s", argv[idx + 1]);
 				idx += 2;
 			} else if (strcmp(argv[idx], "--home") == 0) {
+				if (strlen(argv[idx + 1]) >= sizeof(req.home_dir)) {
+					fprintf(stderr, "Home path exceeds maximum length\n");
+					return 1;
+				}
 				snprintf(req.home_dir, sizeof(req.home_dir), "%s", argv[idx + 1]);
 				idx += 2;
 			} else {
@@ -141,10 +186,19 @@ int main(int argc, char **argv)
 
 		req.op = AUTHD_REQ_PASSWD;
 		if (strcmp(argv[2], "--password-stdin") == 0) {
+			if (strlen(argv[3]) >= sizeof(req.username)) {
+				usage(argv[0]);
+				return 1;
+			}
 			snprintf(req.username, sizeof(req.username), "%s", argv[3]);
 			if (read_password_stdin(req.password, sizeof(req.password)) < 0)
 				return 1;
 		} else {
+			if (strlen(argv[2]) >= sizeof(req.username) ||
+			    strlen(argv[3]) >= sizeof(req.password)) {
+				fprintf(stderr, "Username or password exceeds maximum length\n");
+				return 1;
+			}
 			snprintf(req.username, sizeof(req.username), "%s", argv[2]);
 			snprintf(req.password, sizeof(req.password), "%s", argv[3]);
 		}
@@ -159,6 +213,11 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(argv[1], "set-label") == 0 && argc >= 4) {
+		if (strlen(argv[2]) >= sizeof(req.username) ||
+		    strlen(argv[3]) >= sizeof(req.label)) {
+			fprintf(stderr, "Username or label exceeds maximum length\n");
+			return 1;
+		}
 		req.op = AUTHD_REQ_SETLABEL;
 		snprintf(req.username, sizeof(req.username), "%s", argv[2]);
 		snprintf(req.label, sizeof(req.label), "%s", argv[3]);

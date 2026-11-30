@@ -92,7 +92,7 @@ fi
 # 5. Create PID 1 /init script
 cat > "${STAGE_DIR}/init" <<'EOF'
 #!/bin/sh
-export PATH=/mnt/host:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/mnt/host
 
 mount -t proc none /proc
 mount -t sysfs none /sys

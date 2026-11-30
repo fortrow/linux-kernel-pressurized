@@ -26,7 +26,9 @@
 #include <dirent.h>
 #include <limits.h>
 #include <elf.h>
+#include <dlfcn.h>
 #include <regex.h>
+#include <zlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -66,6 +68,42 @@ static void make_safe_label(const char *prefix, const char *raw,
 		return;
 	}
 	out[oi] = '\0';
+}
+
+static uint16_t fnv1a_path16(const char *s)
+{
+	uint32_t h = 2166136261U;
+
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		h ^= *p;
+		h *= 16777619U;
+	}
+	return (uint16_t)((h >> 16) ^ (h & 0xffffU));
+}
+
+static void make_unique_label(const char *prefix, const char *full_path,
+			      char seen_lbls[][32], char seen_paths[][256],
+			      int *seen_cnt, int max_seen, char out[32])
+{
+	make_safe_label(prefix, full_path, out);
+	for (int i = 0; i < *seen_cnt; i++) {
+		if (strcmp(seen_lbls[i], out) == 0) {
+			if (strcmp(seen_paths[i], full_path) == 0)
+				return;
+			/* Disambiguate colliding basenames with 4-hex path hash */
+			uint16_t h = fnv1a_path16(full_path);
+			size_t cur = strlen(out);
+			if (cur > 26)
+				cur = 26;
+			snprintf(out + cur, 32 - cur, "_%04x", (unsigned int)h);
+			break;
+		}
+	}
+	if (*seen_cnt < max_seen) {
+		snprintf(seen_lbls[*seen_cnt], 32, "%s", out);
+		snprintf(seen_paths[*seen_cnt], 256, "%.255s", full_path);
+		(*seen_cnt)++;
+	}
 }
 
 static bool valid_subj_arg(const char *s)
@@ -554,11 +592,17 @@ int sure_cmd_analyze_elf(int argc, char **argv)
 			subj_lbl, ilbl);
 	}
 
+	char seen_so_lbls[MAX_SO_CLOSURE][32];
+	char seen_so_paths[MAX_SO_CLOSURE][256];
+	int seen_so_cnt = 0;
+
 	for (int i = 0; i < ec.lib_cnt; i++) {
 		char llbl[32];
 		if (real_interp[0] && strcmp(ec.libs[i], real_interp) == 0)
 			continue;
-		make_safe_label("obj:so_", ec.libs[i], llbl);
+		make_unique_label("obj:so_", ec.libs[i], seen_so_lbls,
+				  seen_so_paths, &seen_so_cnt, MAX_SO_CLOSURE,
+				  llbl);
 		emit_file_stmt(out, ec.libs[i], llbl, pin_sha, NULL);
 		fprintf(out, "allow subject %s object %s events { open, read, mmap_exec } max_prov remote;\n",
 			subj_lbl, llbl);
@@ -888,6 +932,158 @@ static void scan_java_bytes(struct runtime_scan *rs, const uint8_t *buf, size_t 
 		rs->needs_ffi_dlopen = true;
 }
 
+static inline uint16_t zip_le16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t zip_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void scan_php_bytes(struct runtime_scan *rs, const uint8_t *buf, size_t sz)
+{
+	rs->needs_socketpair = true;
+	if (buf_has(buf, sz, "shell_exec") || buf_has(buf, sz, "passthru") ||
+	    buf_has(buf, sz, "proc_open") || buf_has(buf, sz, "pcntl_exec") ||
+	    buf_has(buf, sz, "popen(") || buf_has(buf, sz, "system(") ||
+	    buf_has(buf, sz, "exec(") || buf_has_backtick_exec(buf, sz))
+		rs->needs_exec = true;
+	if (buf_has(buf, sz, "eval(") || buf_has(buf, sz, "unserialize(") ||
+	    buf_has(buf, sz, "create_function") || buf_has(buf, sz, "phar://"))
+		rs->warn_deser_eval = true;
+	if (buf_has(buf, sz, "FFI::cdef") || buf_has(buf, sz, "FFI::load") ||
+	    buf_has(buf, sz, "opcache_compile_file")) {
+		rs->needs_jit = true;
+		rs->needs_ffi_dlopen = true;
+	}
+	if (buf_has(buf, sz, "fsockopen") || buf_has(buf, sz, "pfsockopen") ||
+	    buf_has(buf, sz, "stream_socket_client") ||
+	    buf_has(buf, sz, "stream_socket_server") ||
+	    buf_has(buf, sz, "curl_init") || buf_has(buf, sz, "socket_create") ||
+	    buf_has(buf, sz, "new PDO") || buf_has(buf, sz, "mysqli"))
+		rs->needs_net = true;
+}
+
+static void scan_archive_payload(struct runtime_scan *rs, enum runtime_lang lang,
+				 const uint8_t *data, size_t len)
+{
+	if (lang == LANG_JAVA)
+		scan_java_bytes(rs, data, len);
+	else if (lang == LANG_PHP)
+		scan_php_bytes(rs, data, len);
+}
+
+/* Inspect ZIP/JAR/WAR/PHAR Central Directory + DEFLATE/STORED entries safely */
+static void scan_zip_archive(struct runtime_scan *rs, enum runtime_lang lang,
+			     const uint8_t *buf, size_t sz)
+{
+	typedef int (*pfn_inflateInit2_)(z_streamp, int, const char *, int);
+	typedef int (*pfn_inflate)(z_streamp, int);
+	typedef int (*pfn_inflateEnd)(z_streamp);
+	static bool zlib_probed;
+	static pfn_inflateInit2_ fn_init2;
+	static pfn_inflate fn_inflate;
+	static pfn_inflateEnd fn_end;
+
+	if (sz < 22 || memcmp(buf, "PK\x03\x04", 4) != 0)
+		return;
+
+	if (!zlib_probed) {
+		void *zh = dlopen("libz.so.1", RTLD_LAZY);
+		if (zh) {
+			fn_init2 = (pfn_inflateInit2_)dlsym(zh, "inflateInit2_");
+			fn_inflate = (pfn_inflate)dlsym(zh, "inflate");
+			fn_end = (pfn_inflateEnd)dlsym(zh, "inflateEnd");
+		}
+		zlib_probed = true;
+	}
+
+	/* Locate End of Central Directory (0x06054b50) near end of archive */
+	size_t min_eocd = sz > 65557U ? sz - 65557U : 0;
+	size_t eocd_pos = SIZE_MAX;
+	for (size_t p = sz - 22; ; p--) {
+		if (zip_le32(buf + p) == 0x06054b50U) {
+			eocd_pos = p;
+			break;
+		}
+		if (p == min_eocd)
+			break;
+	}
+	if (eocd_pos == SIZE_MAX)
+		return;
+
+	uint16_t cd_entries = zip_le16(buf + eocd_pos + 10);
+	uint32_t cd_size = zip_le32(buf + eocd_pos + 12);
+	uint32_t cd_off = zip_le32(buf + eocd_pos + 16);
+	if ((uint64_t)cd_off + (uint64_t)cd_size > sz)
+		return;
+
+	size_t pos = cd_off;
+	size_t total_inflated = 0;
+	uint16_t max_entries = cd_entries > 4096 ? 4096 : cd_entries;
+
+	for (uint16_t e = 0; e < max_entries && pos + 46 <= cd_off + cd_size; e++) {
+		if (zip_le32(buf + pos) != 0x02014b50U)
+			break;
+		uint16_t method = zip_le16(buf + pos + 10);
+		uint32_t comp_sz = zip_le32(buf + pos + 20);
+		uint32_t uncomp_sz = zip_le32(buf + pos + 24);
+		uint16_t name_len = zip_le16(buf + pos + 28);
+		uint16_t extra_len = zip_le16(buf + pos + 30);
+		uint16_t comm_len = zip_le16(buf + pos + 32);
+		uint32_t lhdr_off = zip_le32(buf + pos + 42);
+		size_t next_cd = pos + 46U + name_len + extra_len + comm_len;
+
+		if (next_cd > cd_off + cd_size)
+			break;
+		/* Scan uncompressed entry path directly */
+		scan_archive_payload(rs, lang, buf + pos + 46U, name_len);
+
+		if (lhdr_off + 30U <= sz && zip_le32(buf + lhdr_off) == 0x04034b50U) {
+			uint16_t ln_len = zip_le16(buf + lhdr_off + 26);
+			uint16_t le_len = zip_le16(buf + lhdr_off + 28);
+			size_t data_off = (size_t)lhdr_off + 30U + ln_len + le_len;
+
+			if (comp_sz > 0 && data_off <= sz && comp_sz <= sz - data_off) {
+				if (method == 0) {
+					scan_archive_payload(rs, lang,
+							     buf + data_off, comp_sz);
+				} else if (method == 8 && fn_init2 && fn_inflate && fn_end &&
+					   uncomp_sz > 0 &&
+					   uncomp_sz <= (4U * 1024U * 1024U) &&
+					   total_inflated + uncomp_sz <= (32U * 1024U * 1024U)) {
+					uint8_t *out = malloc(uncomp_sz);
+					if (out) {
+						z_stream zs;
+						memset(&zs, 0, sizeof(zs));
+						zs.next_in = (Bytef *)(uintptr_t)(buf + data_off);
+						zs.avail_in = comp_sz;
+						zs.next_out = out;
+						zs.avail_out = uncomp_sz;
+						if (fn_init2(&zs, -MAX_WBITS, ZLIB_VERSION,
+							     (int)sizeof(z_stream)) == Z_OK) {
+							int zrc = fn_inflate(&zs, Z_FINISH);
+							size_t got = uncomp_sz - zs.avail_out;
+							fn_end(&zs);
+							if ((zrc == Z_STREAM_END || zrc == Z_OK) &&
+							    got > 0) {
+								total_inflated += got;
+								scan_archive_payload(rs, lang,
+										     out, got);
+							}
+						}
+						free(out);
+					}
+				}
+			}
+		}
+		pos = next_cd;
+	}
+}
+
 static void scan_single_file(struct runtime_scan *rs, const char *path)
 {
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -924,30 +1120,15 @@ static void scan_single_file(struct runtime_scan *rs, const char *path)
 
 	switch (lang) {
 	case LANG_PHP:
-		rs->needs_socketpair = true;
-		if (buf_has(buf, sz, "shell_exec") || buf_has(buf, sz, "passthru") ||
-		    buf_has(buf, sz, "proc_open") || buf_has(buf, sz, "pcntl_exec") ||
-		    buf_has(buf, sz, "popen(") || buf_has(buf, sz, "system(") ||
-		    buf_has(buf, sz, "exec(") || buf_has_backtick_exec(buf, sz))
-			rs->needs_exec = true;
-		if (buf_has(buf, sz, "eval(") || buf_has(buf, sz, "unserialize(") ||
-		    buf_has(buf, sz, "create_function") || buf_has(buf, sz, "phar://"))
-			rs->warn_deser_eval = true;
-		if (buf_has(buf, sz, "FFI::cdef") || buf_has(buf, sz, "FFI::load") ||
-		    buf_has(buf, sz, "opcache_compile_file")) {
-			rs->needs_jit = true;
-			rs->needs_ffi_dlopen = true;
-		}
-		if (buf_has(buf, sz, "fsockopen") || buf_has(buf, sz, "pfsockopen") ||
-		    buf_has(buf, sz, "stream_socket_client") ||
-		    buf_has(buf, sz, "stream_socket_server") ||
-		    buf_has(buf, sz, "curl_init") || buf_has(buf, sz, "socket_create") ||
-		    buf_has(buf, sz, "new PDO") || buf_has(buf, sz, "mysqli"))
-			rs->needs_net = true;
+		scan_php_bytes(rs, buf, sz);
+		if (sz >= 4 && memcmp(buf, "PK\x03\x04", 4) == 0)
+			scan_zip_archive(rs, LANG_PHP, buf, sz);
 		break;
 
 	case LANG_JAVA:
 		scan_java_bytes(rs, buf, sz);
+		if (sz >= 4 && memcmp(buf, "PK\x03\x04", 4) == 0)
+			scan_zip_archive(rs, LANG_JAVA, buf, sz);
 		break;
 
 	case LANG_PYTHON:
@@ -1227,9 +1408,14 @@ int sure_cmd_scan_runtime(int argc, char **argv)
 				      rs->needs_jit, rs->needs_exec);
 
 	/* Label & pin every scanned application script / archive / class */
+	char seen_code_lbls[256][32];
+	char seen_code_paths[256][256];
+	int seen_code_cnt = 0;
+
 	for (int i = 0; i < rs->file_cnt; i++) {
 		char flbl[32];
-		make_safe_label("obj:code_", rs->files[i], flbl);
+		make_unique_label("obj:code_", rs->files[i], seen_code_lbls,
+				  seen_code_paths, &seen_code_cnt, 256, flbl);
 		emit_file_stmt(out, rs->files[i], flbl, pin_sha, NULL);
 		fprintf(out, "allow subject %s object %s events { open, read } max_prov remote;\n",
 			subj_lbl, flbl);
@@ -1241,9 +1427,15 @@ int sure_cmd_scan_runtime(int argc, char **argv)
 
 	/* For shell scripts, emit explicit allowlist of discovered external commands */
 	if (rs->primary_lang == LANG_SHELL) {
+		char seen_cmd_lbls[64][32];
+		char seen_cmd_paths[64][256];
+		int seen_cmd_cnt = 0;
+
 		for (int i = 0; i < rs->shell_cmd_cnt; i++) {
 			char clbl[32];
-			make_safe_label("obj:cmd_", rs->shell_cmds[i], clbl);
+			make_unique_label("obj:cmd_", rs->shell_cmds[i],
+					  seen_cmd_lbls, seen_cmd_paths,
+					  &seen_cmd_cnt, 64, clbl);
 			emit_file_stmt(out, rs->shell_cmds[i], clbl, pin_sha, NULL);
 			fprintf(out, "allow subject %s object %s events { open, read, exec, mmap_exec } max_prov auth_local;\n",
 				subj_lbl, clbl);
@@ -1262,7 +1454,7 @@ int sure_cmd_scan_runtime(int argc, char **argv)
 			subj_lbl, subj_lbl, subj_lbl);
 	}
 	if (rs->primary_lang == LANG_PHP) {
-		fprintf(out, "unix_socket allow subject %s type stream ops { create, bind, send, recv } endpoint /run/php-fpm/*.sock peer * max_prov remote;\n",
+		fprintf(out, "unix_socket allow subject %s type stream ops { create, bind, send, recv } endpoint /run/php-fpm/* peer * max_prov remote;\n",
 			subj_lbl);
 	}
 	if (rs->needs_net) {

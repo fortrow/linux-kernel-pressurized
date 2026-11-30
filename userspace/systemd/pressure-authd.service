@@ -1,12 +1,14 @@
 [Unit]
 Description=Pressure Cryptographic Authentication & Secret UID Authority
 DefaultDependencies=no
-Before=systemd-user-sessions.service display-manager.service getty.target
-After=local-fs.target
+Before=systemd-user-sessions.service display-manager.service getty.target sshd.service
+After=local-fs.target sys-kernel-security.mount
 
 [Service]
 Type=simple
 ExecStart=/usr/sbin/pressure-authd
+LimitCORE=0
+UMask=0077
 Restart=always
 RestartSec=1
 

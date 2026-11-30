@@ -240,6 +240,8 @@ static int exchange(int fd, uint32_t xid, const unsigned char mac[6],
 			continue;
 		if ((state == SELECT || state == RENEW) && reply->server != current->server)
 			continue;
+		if (state == RENEW && server->sin_addr.s_addr != current->server)
+			continue;
 		if (state != DISCOVER && reply->type == DHCP_NAK) {
 			errno = ECONNREFUSED;
 			return -1;

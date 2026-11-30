@@ -66,7 +66,7 @@ KERNEL_CMDLINE="console=ttyS0 earlyprintk=serial,ttyS0,115200"
 
 if [[ "${GDB_MODE}" -eq 1 ]]; then
     KERNEL_CMDLINE="${KERNEL_CMDLINE} nokaslr"
-    QEMU_ARGS+=(-s -S)
+    QEMU_ARGS+=(-gdb tcp:127.0.0.1:1234 -S)
 fi
 
 if [[ "${PRESSURE_TEST}" -eq 1 ]]; then

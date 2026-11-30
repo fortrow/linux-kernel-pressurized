@@ -7,6 +7,7 @@
  * one-time kernel ticket mapping random userspace pub_uid -> secret kpriv_uid.
  */
 
+#define _GNU_SOURCE
 #define PAM_SM_AUTH
 #define PAM_SM_ACCOUNT
 #define PAM_SM_SESSION
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <security/pam_modules.h>
@@ -27,7 +29,7 @@ static void pam_cleanup_pw(pam_handle_t *pamh, void *data, int error_status)
 	(void)pamh;
 	(void)error_status;
 	if (data) {
-		memset(data, 0, strlen((char *)data));
+		explicit_bzero(data, strlen((char *)data));
 		free(data);
 	}
 }
@@ -36,7 +38,8 @@ static int call_authd(const struct authd_request *req,
 		      struct authd_response *resp)
 {
 	struct sockaddr_un sun = { .sun_family = AF_UNIX };
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	size_t off = 0;
 
 	if (fd < 0)
 		return -1;
@@ -45,12 +48,41 @@ static int call_authd(const struct authd_request *req,
 		close(fd);
 		return -1;
 	}
-	if (write(fd, req, sizeof(*req)) != (ssize_t)sizeof(*req) ||
-	    read(fd, resp, sizeof(*resp)) != (ssize_t)sizeof(*resp)) {
-		close(fd);
-		return -1;
+	while (off < sizeof(*req)) {
+		ssize_t n = send(fd, (const char *)req + off,
+				 sizeof(*req) - off, MSG_NOSIGNAL);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		if (n == 0) {
+			close(fd);
+			return -1;
+		}
+		off += (size_t)n;
+	}
+	off = 0;
+	while (off < sizeof(*resp)) {
+		ssize_t n = recv(fd, (char *)resp + off, sizeof(*resp) - off, 0);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		if (n == 0) {
+			close(fd);
+			return -1;
+		}
+		off += (size_t)n;
 	}
 	close(fd);
+	if (resp->magic != AUTHD_PROTO_MAGIC)
+		return -1;
 	return resp->status;
 }
 
@@ -58,6 +90,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags,
 				   int argc, const char **argv)
 {
 	const char *user = NULL, *authtok = NULL, *tty = NULL, *rhost = NULL;
+	char *pw_copy;
+	int rc;
 	struct authd_request req = {
 		.magic = AUTHD_PROTO_MAGIC,
 		.op = AUTHD_REQ_LOGIN,
@@ -69,10 +103,11 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags,
 	(void)argc;
 	(void)argv;
 
-	if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user)
+	if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user ||
+	    strlen(user) >= sizeof(req.username))
 		return PAM_USER_UNKNOWN;
 	if (pam_get_authtok(pamh, PAM_AUTHTOK, &authtok, NULL) != PAM_SUCCESS ||
-	    !authtok)
+	    !authtok || strlen(authtok) >= sizeof(req.password))
 		return PAM_AUTH_ERR;
 
 	(void)pam_get_item(pamh, PAM_TTY, (const void **)&tty);
@@ -84,21 +119,32 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags,
 		snprintf(req.tty_path, sizeof(req.tty_path), "%s", tty);
 	if (rhost)
 		snprintf(req.rhost, sizeof(req.rhost), "%s", rhost);
-	{
+	if (getuid() == 0 && geteuid() == 0) {
 		const char *ttl_env = getenv("PRESSURE_LOGIN_TTL");
+
 		if (ttl_env && ttl_env[0]) {
 			unsigned long ttl_v = strtoul(ttl_env, NULL, 10);
+
 			if (ttl_v > 0 && ttl_v <= 65535UL)
 				req.reserved = (uint16_t)ttl_v;
 		}
 	}
 
-	if (call_authd(&req, &resp) != 0)
+	rc = call_authd(&req, &resp);
+	explicit_bzero(&req, sizeof(req));
+	if (rc != 0)
 		return PAM_AUTH_ERR;
 
+	pw_copy = strdup(authtok);
+	if (!pw_copy)
+		return PAM_BUF_ERR;
 	/* Stash password briefly in PAM data so open_session can request the PID ticket */
-	pam_set_data(pamh, "pressure_verified_pw", strdup(authtok),
-		     pam_cleanup_pw);
+	if (pam_set_data(pamh, "pressure_verified_pw", pw_copy,
+			 pam_cleanup_pw) != PAM_SUCCESS) {
+		explicit_bzero(pw_copy, strlen(pw_copy));
+		free(pw_copy);
+		return PAM_BUF_ERR;
+	}
 	return PAM_SUCCESS;
 }
 
@@ -120,7 +166,8 @@ PAM_EXTERN int pam_sm_acct_mgmt(pam_handle_t *pamh, int flags,
 	struct authd_response resp = {};
 
 	(void)flags; (void)argc; (void)argv;
-	if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user)
+	if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user ||
+	    strlen(user) >= sizeof(req.username))
 		return PAM_USER_UNKNOWN;
 	snprintf(req.username, sizeof(req.username), "%s", user);
 	if (call_authd(&req, &resp) != 0 || resp.is_daemon)
@@ -132,6 +179,7 @@ PAM_EXTERN int pam_sm_open_session(pam_handle_t *pamh, int flags,
 				   int argc, const char **argv)
 {
 	const char *user = NULL, *tty = NULL, *rhost = NULL, *pw = NULL;
+	int rc;
 	struct authd_request req = {
 		.magic = AUTHD_PROTO_MAGIC,
 		.op = AUTHD_REQ_LOGIN,
@@ -140,12 +188,13 @@ PAM_EXTERN int pam_sm_open_session(pam_handle_t *pamh, int flags,
 	struct authd_response resp = {};
 
 	(void)flags; (void)argc; (void)argv;
-	if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user)
+	if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user ||
+	    strlen(user) >= sizeof(req.username))
 		return PAM_SESSION_ERR;
 	(void)pam_get_data(pamh, "pressure_verified_pw", (const void **)&pw);
 	if (!pw)
 		(void)pam_get_item(pamh, PAM_AUTHTOK, (const void **)&pw);
-	if (!pw)
+	if (!pw || strlen(pw) >= sizeof(req.password))
 		return PAM_SESSION_ERR;
 
 	(void)pam_get_item(pamh, PAM_TTY, (const void **)&tty);
@@ -157,16 +206,22 @@ PAM_EXTERN int pam_sm_open_session(pam_handle_t *pamh, int flags,
 		snprintf(req.tty_path, sizeof(req.tty_path), "%s", tty);
 	if (rhost)
 		snprintf(req.rhost, sizeof(req.rhost), "%s", rhost);
-	{
+	if (getuid() == 0 && geteuid() == 0) {
 		const char *ttl_env = getenv("PRESSURE_LOGIN_TTL");
+
 		if (ttl_env && ttl_env[0]) {
 			unsigned long ttl_v = strtoul(ttl_env, NULL, 10);
+
 			if (ttl_v > 0 && ttl_v <= 65535UL)
 				req.reserved = (uint16_t)ttl_v;
 		}
 	}
 
-	if (call_authd(&req, &resp) != 0)
+	rc = call_authd(&req, &resp);
+	explicit_bzero(&req, sizeof(req));
+	/* Scrub cached verified password now that session ticket is minted */
+	(void)pam_set_data(pamh, "pressure_verified_pw", NULL, NULL);
+	if (rc != 0)
 		return PAM_PERM_DENIED; /* e.g. TTY max_sessions exceeded! */
 
 	return PAM_SUCCESS;

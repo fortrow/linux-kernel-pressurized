@@ -7,8 +7,10 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 struct sure_sha256_ctx {
 	uint32_t state[8];
@@ -192,31 +194,47 @@ static inline bool sure_hex_to_bytes32(const char *hex, uint8_t out[32])
 	return true;
 }
 
-static inline int sure_sha256_file(const char *path, uint8_t raw_out[32],
-				   char hex_out[65])
+static inline int sure_sha256_fd(int fd, uint8_t raw_out[32],
+				 char hex_out[65])
 {
 	uint8_t buf[16384];
 	struct sure_sha256_ctx ctx;
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	struct stat st;
 
-	if (fd < 0)
+	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+		return -1;
+	if (lseek(fd, 0, SEEK_SET) < 0)
 		return -1;
 	sure_sha256_init(&ctx);
 	for (;;) {
 		ssize_t r = read(fd, buf, sizeof(buf));
+
 		if (r < 0) {
-			close(fd);
+			if (errno == EINTR)
+				continue;
 			return -1;
 		}
 		if (r == 0)
 			break;
 		sure_sha256_update(&ctx, buf, (size_t)r);
 	}
-	close(fd);
 	sure_sha256_final(&ctx, raw_out);
 	if (hex_out)
 		sure_bytes32_to_hex(raw_out, hex_out);
 	return 0;
+}
+
+static inline int sure_sha256_file(const char *path, uint8_t raw_out[32],
+				   char hex_out[65])
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int rc;
+
+	if (fd < 0)
+		return -1;
+	rc = sure_sha256_fd(fd, raw_out, hex_out);
+	close(fd);
+	return rc;
 }
 
 #endif /* _SURE_SHA256_H */

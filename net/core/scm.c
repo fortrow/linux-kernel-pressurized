@@ -21,6 +21,7 @@
 #include <linux/interrupt.h>
 #include <linux/netdevice.h>
 #include <linux/security.h>
+#include <linux/pressure_vfs.h>
 #include <linux/pid_namespace.h>
 #include <linux/pid.h>
 #include <uapi/linux/pidfd.h>
@@ -385,8 +386,10 @@ void scm_detach_fds(struct msghdr *msg, struct scm_cookie *scm, bool notrunc)
 	int err = 0, i;
 
 	/* no use for FD passing from kernel space callers */
-	if (WARN_ON_ONCE(!msg->msg_control_is_user))
+	if (WARN_ON_ONCE(!msg->msg_control_is_user)) {
+		__scm_destroy(scm);
 		return;
+	}
 
 	if (msg->msg_flags & MSG_CMSG_COMPAT) {
 		scm_detach_fds_compat(msg, scm, notrunc);
@@ -567,10 +570,16 @@ void scm_recv_unix(struct socket *sock, struct msghdr *msg,
 		return;
 
 	if (scm->fp) {
-		struct unix_sock *u;
+		if (unlikely(!msg->msg_control_is_user ||
+			     pressure_vfs_scm_carrier_check(sock->sk) < 0)) {
+			msg->msg_flags |= MSG_CTRUNC;
+			__scm_destroy(scm);
+		} else {
+			struct unix_sock *u;
 
-		u = unix_sk(sock->sk);
-		scm_detach_fds(msg, scm, READ_ONCE(u->scm_rights_notrunc));
+			u = unix_sk(sock->sk);
+			scm_detach_fds(msg, scm, READ_ONCE(u->scm_rights_notrunc));
+		}
 	}
 
 	if (sock->sk->sk_scm_pidfd)

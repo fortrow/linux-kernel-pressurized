@@ -20,6 +20,7 @@ netdev lo label dev:net_lo class net_lo origin local;
 netdev $WAN_IF label dev:net_wan class net_ext origin remote optional;
 
 # 2. Include base managed-runtime & interpreter rules (PHP, Java, Python, JS, Ruby, Perl, Lua, .NET, sh/bash)
+policy flush;
 include "interpreters.pr";
 
 # 3. Local developer ergonomic grants (AUTH_LOCAL only -- never granted to REMOTE!)
@@ -29,7 +30,7 @@ allow subject subj:user_* object obj:posix_fd_abi events { posix_fd } max_prov a
 allow subject subj:user_* object *                events { anon_jit } max_prov auth_local;
 
 # Even on a developer machine, any process tainted with REMOTE network provenance cannot drop to a shell!
-deny subject subj:user_dev object * events { mknod, setuid } max_prov remote;
+deny subject subj:user_*  object * events { exec, mknod, setuid } max_prov remote;
 deny subject subj:daemon_* object * events { exec, mknod, setuid } max_prov remote;
 
 # 4. AF_UNIX IPC for local builds, language servers, Docker/Podman sockets, socketpairs & sfw broker
@@ -61,10 +62,22 @@ sfw_socket allow bind subject subj:user_* uid * dst 127.0.0.1/32 ports 1024-6553
 sfw_socket allow bind subject subj:user_* uid * dst ::1/128      ports 1024-65535 dev * max_prov auth_local;
 sfw_socket allow connect subject subj:user_* uid * dst 0.0.0.0/0 ports 22  dev * max_prov auth_local;
 sfw_socket allow connect subject subj:user_* uid * dst ::/0      ports 22  dev * max_prov auth_local;
+sfw_socket allow send    subject subj:user_* uid * dst 0.0.0.0/0 ports 22  dev * max_prov remote;
+sfw_socket allow recv    subject subj:user_* uid * dst 0.0.0.0/0 ports 22  dev * max_prov remote;
+sfw_socket allow send    subject subj:user_* uid * dst ::/0      ports 22  dev * max_prov remote;
+sfw_socket allow recv    subject subj:user_* uid * dst ::/0      ports 22  dev * max_prov remote;
 sfw_socket allow connect subject subj:user_* uid * dst 0.0.0.0/0 ports 80  dev * max_prov auth_local;
 sfw_socket allow connect subject subj:user_* uid * dst ::/0      ports 80  dev * max_prov auth_local;
+sfw_socket allow send    subject subj:user_* uid * dst 0.0.0.0/0 ports 80  dev * max_prov remote;
+sfw_socket allow recv    subject subj:user_* uid * dst 0.0.0.0/0 ports 80  dev * max_prov remote;
+sfw_socket allow send    subject subj:user_* uid * dst ::/0      ports 80  dev * max_prov remote;
+sfw_socket allow recv    subject subj:user_* uid * dst ::/0      ports 80  dev * max_prov remote;
 sfw_socket allow connect subject subj:user_* uid * dst 0.0.0.0/0 ports 443 dev * max_prov auth_local;
 sfw_socket allow connect subject subj:user_* uid * dst ::/0      ports 443 dev * max_prov auth_local;
+sfw_socket allow send    subject subj:user_* uid * dst 0.0.0.0/0 ports 443 dev * max_prov remote;
+sfw_socket allow recv    subject subj:user_* uid * dst 0.0.0.0/0 ports 443 dev * max_prov remote;
+sfw_socket allow send    subject subj:user_* uid * dst ::/0      ports 443 dev * max_prov remote;
+sfw_socket allow recv    subject subj:user_* uid * dst ::/0      ports 443 dev * max_prov remote;
 sfw_socket allow send uid * dst 0.0.0.0/0 ports 53 dev * max_prov auth_local;
 sfw_socket allow recv uid * dst 0.0.0.0/0 ports 53 dev * max_prov auth_local;
 sfw_socket allow send uid * dst ::/0      ports 53 dev * max_prov auth_local;
