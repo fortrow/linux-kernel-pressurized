@@ -47,7 +47,7 @@ static bool caller_can_enter_confinement(void)
 	return capable(CAP_MAC_ADMIN) || capable(CAP_SYS_ADMIN);
 }
 
-static bool caller_is_local_admin(void)
+bool pressure_caller_is_local_admin(void)
 {
 	const struct cred *cred = current_cred();
 	const struct pressure_cred_blob *cb = pressure_cred(cred);
@@ -66,6 +66,11 @@ static bool caller_is_local_admin(void)
 	    !caller_has_verified_console_seat(cred))
 		return false;
 	return capable(CAP_MAC_ADMIN) || capable(CAP_SYS_ADMIN);
+}
+
+static bool caller_is_local_admin(void)
+{
+	return pressure_caller_is_local_admin();
 }
 
 static const char *stage_to_str(int stg)
@@ -471,9 +476,14 @@ static ssize_t label_path_write(struct file *file, const char __user *buf,
 	kbuf[count] = '\0';
 
 	if (strncmp(kbuf, "v2 ", 3) == 0) {
-		if (sscanf(kbuf + 3, "%x %u %u %u %llx %67s %31s %255s",
+		int pos = 0;
+
+		if (sscanf(kbuf + 3, "%x %u %u %u %llx %67s %31s %n",
 			   &flags_val, &owner_pub_uid, &mls_min, &mls_max,
-			   &mls_cats, sha_s, label, path_s) != 8)
+			   &mls_cats, sha_s, label, &pos) != 7 || pos <= 0)
+			return -EINVAL;
+		strscpy(path_s, strim(kbuf + 3 + pos), sizeof(path_s));
+		if (path_s[0] != '/')
 			return -EINVAL;
 		if (mls_min > 0xffffU || mls_max > 0xffffU ||
 		    (mls_max && mls_max < mls_min))
@@ -487,8 +497,13 @@ static ssize_t label_path_write(struct file *file, const char __user *buf,
 		}
 		has_v2 = true;
 	} else {
-		if (sscanf(kbuf, "%x %u %31s %255s", &flags_val, &owner_pub_uid,
-			   label, path_s) != 4)
+		int pos = 0;
+
+		if (sscanf(kbuf, "%x %u %31s %n", &flags_val, &owner_pub_uid,
+			   label, &pos) != 3 || pos <= 0)
+			return -EINVAL;
+		strscpy(path_s, strim(kbuf + pos), sizeof(path_s));
+		if (path_s[0] != '/')
 			return -EINVAL;
 	}
 

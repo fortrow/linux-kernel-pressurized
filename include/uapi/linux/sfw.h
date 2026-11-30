@@ -149,6 +149,7 @@ struct pressure_xattr_disk_v2 {
 #define SFW_OP_GETPEERNAME		13
 #define SFW_OP_SETSOCKOPT		14
 #define SFW_OP_SHUTDOWN			15
+#define SFW_OP_GETSOCKOPT		16
 
 #define SFW_FLAG_NONBLOCK		0x0001U
 #define SFW_FLAG_STREAM_PIPE		0x0002U
@@ -165,6 +166,8 @@ struct pressure_xattr_disk_v2 {
 #define SFW_SOCKOPT_BROADCAST		4
 #define SFW_SOCKOPT_TCP_NODELAY		5
 #define SFW_SOCKOPT_IPV6_V6ONLY		6
+#define SFW_SOCKOPT_ERROR		7
+#define SFW_SOCKOPT_TYPE		8
 
 #define SFW_RULE_ALLOW			1
 #define SFW_RULE_DENY			0

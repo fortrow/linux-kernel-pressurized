@@ -95,6 +95,8 @@ extern int pressure_sfw_authorize6(struct task_struct *peer_task,
 				   const struct in6_addr *ipv6_addr,
 				   u16 host_port, const char *ifname,
 				   u64 sock_pub_id);
+extern u8 pressure_sfw_effective_prov(struct task_struct *peer_task,
+				      const struct cred *peer_cred);
 extern void pressure_taint_task_remote(struct task_struct *peer_task);
 extern void pressure_taint_unix_sock_remote(struct socket *sock);
 
@@ -153,6 +155,7 @@ struct sfw_conn_ctx {
 	u64 token;
 	u64 auth_policy_gen;
 	pid_t last_sender_pid;
+	u8 auth_prov;
 	unsigned long last_active_jiffies;
 
 	enum sfw_conn_mode mode;
@@ -728,6 +731,24 @@ static int sfw_flush_tx_resp(struct sfw_conn_ctx *ctx)
 	return 0;
 }
 
+static u8 peek_sender_live_prov(struct sfw_conn_ctx *ctx,
+				struct pid *sender_pid)
+{
+	struct task_struct *t = NULL;
+	const struct cred *c = NULL;
+	u8 prov;
+
+	rcu_read_lock();
+	if (sender_pid)
+		t = pid_task(sender_pid, PIDTYPE_PID);
+	if (!t && ctx->peer_pid)
+		t = pid_task(ctx->peer_pid, PIDTYPE_PID);
+	c = t ? __task_cred(t) : ctx->peer_cred;
+	prov = pressure_sfw_effective_prov(t, c);
+	rcu_read_unlock();
+	return prov;
+}
+
 static int sfw_enter_stream_pipe_prep(struct sfw_conn_ctx *ctx)
 {
 	if (!ctx->pipe_buf) {
@@ -736,6 +757,7 @@ static int sfw_enter_stream_pipe_prep(struct sfw_conn_ctx *ctx)
 			return -ENOMEM;
 	}
 	ctx->auth_policy_gen = pressure_get_policy_gen();
+	ctx->auth_prov = peek_sender_live_prov(ctx, NULL);
 	sfw_register_token(ctx);
 	return 0;
 }
@@ -745,11 +767,13 @@ static int sfw_reverify_stream_dir(struct sfw_conn_ctx *ctx, u32 dir,
 {
 	u64 cur_gen = pressure_get_policy_gen();
 	pid_t spid = sender_pid ? pid_vnr(sender_pid) : 0;
+	u8 live_prov = peek_sender_live_prov(ctx, sender_pid);
 	struct task_struct *peer_task = NULL;
 	const struct cred *req_cred = NULL;
 	int err;
 
 	if (cur_gen == ctx->auth_policy_gen &&
+	    live_prov == ctx->auth_prov &&
 	    (spid == 0 || spid == ctx->last_sender_pid) &&
 	    ctx->principal.session_priv_id == 0)
 		return 0;
@@ -772,6 +796,7 @@ static int sfw_reverify_stream_dir(struct sfw_conn_ctx *ctx, u32 dir,
 
 	if (err == 0) {
 		ctx->auth_policy_gen = cur_gen;
+		ctx->auth_prov = live_prov;
 		if (spid > 0)
 			ctx->last_sender_pid = spid;
 	}
@@ -1094,6 +1119,28 @@ static void sfw_exec_ctrl_op(struct sfw_conn_ctx *tctx,
 		case SFW_SOCKOPT_IPV6_V6ONLY:
 			if (sk->sk_family == AF_INET6)
 				sk->sk_ipv6only = val ? 1 : 0;
+			break;
+		default:
+			resp->status = -ENOPROTOOPT;
+			break;
+		}
+		break;
+	}
+	case SFW_OP_GETSOCKOPT: {
+		struct sock *sk = tctx->ip_sock->sk;
+
+		if (!sk) {
+			resp->status = -EBADF;
+			break;
+		}
+		switch (req->proto) {
+		case SFW_SOCKOPT_ERROR:
+			resp->status = 0;
+			resp->payload_len = (u32)sock_error(sk);
+			break;
+		case SFW_SOCKOPT_TYPE:
+			resp->status = 0;
+			resp->payload_len = (u32)sk->sk_type;
 			break;
 		default:
 			resp->status = -ENOPROTOOPT;
@@ -1931,6 +1978,29 @@ static bool sfw_dispatch_rpc(struct sfw_conn_ctx *ctx, struct sfw_req_hdr *req,
 		case SFW_SOCKOPT_IPV6_V6ONLY:
 			if (sk->sk_family == AF_INET6)
 				sk->sk_ipv6only = val ? 1 : 0;
+			break;
+		default:
+			resp.status = -ENOPROTOOPT;
+			break;
+		}
+		break;
+	}
+	case SFW_OP_GETSOCKOPT: {
+		struct sock *sk;
+
+		if (!ctx->ip_sock || !ctx->ip_sock->sk) {
+			resp.status = -EBADF;
+			break;
+		}
+		sk = ctx->ip_sock->sk;
+		switch (req->proto) {
+		case SFW_SOCKOPT_ERROR:
+			resp.status = 0;
+			resp.payload_len = (u32)sock_error(sk);
+			break;
+		case SFW_SOCKOPT_TYPE:
+			resp.status = 0;
+			resp.payload_len = (u32)sk->sk_type;
 			break;
 		default:
 			resp.status = -ENOPROTOOPT;

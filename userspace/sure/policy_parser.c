@@ -20,6 +20,8 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
+#include <sys/random.h>
+#include <time.h>
 
 #include "../../include/uapi/linux/sfw.h"
 #include "policy_parser.h"
@@ -480,11 +482,31 @@ static bool parse_ip_and_port(const char *s, int *fam_out, char *ip_out,
 	return true;
 }
 
+static uint64_t gen_csprng_pub_id(void)
+{
+	uint64_t v = 0;
+
+	if (getrandom(&v, sizeof(v), 0) != (ssize_t)sizeof(v))
+		v = ((uint64_t)getpid() << 32) ^ (uint64_t)time(NULL);
+	return v | 1ULL;
+}
+
+static bool valid_file_target_path(const char *s)
+{
+	if (!s || s[0] != '/')
+		return false;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		if (*p < 0x20 || *p == 0x7f)
+			return false;
+	}
+	return true;
+}
+
 static int parse_file_recursive(struct pr_ctx *ctx, const char *filepath,
 				int depth);
 
 static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
-			int ntok, char toks[][128])
+			int ntok, char toks[][128], int depth_left)
 {
 	if (ntok == 0)
 		return 0;
@@ -532,7 +554,7 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 			snprintf(inc_path, sizeof(inc_path), "%s/%s",
 				 dirname(fcopy), toks[1]);
 		}
-		return parse_file_recursive(ctx, inc_path, MAX_INC_DEPTH);
+		return parse_file_recursive(ctx, inc_path, depth_left - 1);
 	}
 
 	if (ctx->op_cnt >= MAX_STMTS) {
@@ -624,10 +646,17 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 	/* 5. device / netdev */
 	if (strcmp(toks[0], "device") == 0 || strcmp(toks[0], "netdev") == 0) {
 		bool is_net = (strcmp(toks[0], "netdev") == 0);
-		if (ntok < 2) {
+		if (ntok < 2 || !toks[1][0]) {
 			fprintf(stderr, "%s:%d: missing target in %s rule\n",
 				file, line, toks[0]);
 			return -1;
+		}
+		for (const unsigned char *p = (const unsigned char *)toks[1]; *p; p++) {
+			if (*p <= 0x20 || *p == 0x7f) {
+				fprintf(stderr, "%s:%d: invalid device target '%s'\n",
+					file, line, toks[1]);
+				return -1;
+			}
 		}
 		snprintf(op->target, sizeof(op->target), "%s", toks[1]);
 		int dcls = is_net ? PDEV_NET_EXT : -1;
@@ -693,6 +722,11 @@ static int compile_stmt(struct pr_ctx *ctx, const char *file, int line,
 		if (ntok < 3) {
 			fprintf(stderr, "%s:%d: incomplete %s statement\n",
 				file, line, toks[0]);
+			return -1;
+		}
+		if (!valid_file_target_path(toks[1])) {
+			fprintf(stderr, "%s:%d: invalid file target path '%s' (must be absolute without control chars)\n",
+				file, line, toks[1]);
 			return -1;
 		}
 		snprintf(op->target, sizeof(op->target), "%s", toks[1]);
@@ -1579,7 +1613,7 @@ static int parse_file_recursive(struct pr_ctx *ctx, const char *filepath,
 		if (c == ';') {
 			if (ntok > 0) {
 				if (compile_stmt(ctx, filepath, stmt_line,
-						 ntok, toks) < 0) {
+						 ntok, toks, depth_left) < 0) {
 					fclose(f);
 					return -1;
 				}
@@ -1916,8 +1950,7 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 				struct pressure_xattr_disk_v2 xd2 = {
 					.magic = PRESSURE_XATTR_MAGIC_V2,
 					.flags = op->u1,
-					.file_pub_id = ((uint64_t)rand() << 32) |
-						       (uint64_t)rand() | 1ULL,
+					.file_pub_id = gen_csprng_pub_id(),
 					.owner_pub_uid = op->u2,
 					.mls_min_level = op->mls_min,
 					.mls_max_level = op->mls_max ? op->mls_max : op->mls_min,
@@ -1942,8 +1975,7 @@ static int apply_compiled_ops(const struct pr_ctx *ctx)
 				struct pressure_xattr_disk xd = {
 					.magic = PRESSURE_XATTR_MAGIC,
 					.flags = op->u1,
-					.file_pub_id = ((uint64_t)rand() << 32) |
-						       (uint64_t)rand() | 1ULL,
+					.file_pub_id = gen_csprng_pub_id(),
 					.owner_pub_uid = op->u2,
 				};
 				snprintf(xd.label, sizeof(xd.label), "%s", op->label);

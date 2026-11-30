@@ -4,6 +4,7 @@
 
 #include <linux/types.h>
 #include <linux/spinlock.h>
+#include <linux/seqlock.h>
 #include <linux/atomic.h>
 #include <linux/hashtable.h>
 #include <linux/lsm_hooks.h>
@@ -110,10 +111,14 @@ struct pressure_file_blob {
 	u64 opener_kpriv_uid;
 	dev_t claimed_rdev;
 	u8 opener_provenance;
-	/* O(1) lockless per-open-FD decision cache */
+	/* O(1) SMP-safe per-open-FD decision cache */
+	seqlock_t cache_lock;
 	u64 cached_policy_gen;
+	u64 cached_kpriv_uid;
+	u64 cached_session_priv_id;
 	u32 cached_allow_mask;
 	u8 cached_prov;
+	char cached_subj[32];
 };
 
 struct pressure_sock_blob {
@@ -442,8 +447,11 @@ int pressure_sfw_authorize6(struct task_struct *peer_task,
 			    const struct cred *peer_cred, u32 dir,
 			    const struct in6_addr *ipv6_addr, u16 host_port,
 			    const char *ifname, u64 sock_pub_id);
+u8 pressure_sfw_effective_prov(struct task_struct *peer_task,
+			       const struct cred *peer_cred);
 void pressure_taint_task_remote(struct task_struct *peer_task);
 void pressure_taint_unix_sock_remote(struct socket *sock);
+bool pressure_caller_is_local_admin(void);
 
 /* Audit ring helpers for securityfs.c */
 int pressure_format_users(struct seq_file *m, void *v);

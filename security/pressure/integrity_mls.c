@@ -90,8 +90,12 @@ int pressure_verify_file_integrity(struct file *file)
 	    READ_ONCE(ib->verified_mtime_sec) == cur_mtime)
 		return 0;
 
-	if (!(file->f_mode & FMODE_READ))
-		return 0;
+	if (!(file->f_mode & FMODE_READ)) {
+		pressure_record_violation(current, PVIO_INTEGRITY_MISMATCH,
+					  (u32)inode->i_ino,
+					  "pinned_file_unreadable");
+		return READ_ONCE(pressure_enforce) ? -EACCES : 0;
+	}
 
 	buf = kvmalloc(16384, GFP_KERNEL);
 	if (!buf)
@@ -255,17 +259,41 @@ static bool boot_pattern_match(const char *pat, const char *val)
 	return strcmp(pat, val) == 0;
 }
 
-static void current_boot_exe_label(char *out, size_t sz)
+static void current_boot_exe_label(char *out, size_t sz, bool *trusted_sure_out)
 {
 	struct file *exe = NULL;
 
+	if (trusted_sure_out)
+		*trusted_sure_out = false;
 	if (current->mm)
 		exe = get_mm_exe_file(current->mm);
 	if (exe) {
-		struct pressure_inode_blob *ib = pressure_inode(file_inode(exe));
+		struct inode *einode = file_inode(exe);
+		struct pressure_inode_blob *ib = pressure_inode(einode);
+		bool root_clean = einode && S_ISREG(einode->i_mode) &&
+				  uid_eq(einode->i_uid, GLOBAL_ROOT_UID) &&
+				  !(einode->i_mode & (S_IWGRP | S_IWOTH)) &&
+				  !(ib && (READ_ONCE(ib->flags) &
+					   PRESSURE_INODE_REMOTE_WRITTEN));
 
 		if (ib && ib->label[0]) {
 			strscpy(out, ib->label, sz);
+			if (trusted_sure_out && root_clean &&
+			    !strcmp(ib->label, "obj:bin_sure"))
+				*trusted_sure_out = true;
+			fput(exe);
+			return;
+		}
+		if (exe->f_path.dentry) {
+			struct dentry *de = exe->f_path.dentry;
+			struct dentry *par = de->d_parent;
+
+			snprintf(out, sz, "exe:%s", de->d_name.name);
+			if (trusted_sure_out && root_clean &&
+			    !strcmp(de->d_name.name, "sure") && par &&
+			    (!strcmp(par->d_name.name, "sbin") ||
+			     !strcmp(par->d_name.name, "bin")))
+				*trusted_sure_out = true;
 			fput(exe);
 			return;
 		}
@@ -376,9 +404,11 @@ int pressure_boot_manifest_check(const struct cred *cred,
 	if (!cb || cb->confined || strcmp(cb->label, "subj:boot") != 0)
 		return 0;
 
-	current_boot_exe_label(exe_lbl, sizeof(exe_lbl));
-	/* Always permit sure/press policy loader itself to load rules */
-	if (!strcmp(exe_lbl, "exe:sure") || !strcmp(exe_lbl, "obj:bin_sure"))
+	bool trusted_sure = false;
+
+	current_boot_exe_label(exe_lbl, sizeof(exe_lbl), &trusted_sure);
+	/* Only permit a root-owned, untampered /sbin/sure (obj:bin_sure) loader */
+	if (trusted_sure)
 		return 0;
 
 	h = boot_edge_hash(exe_lbl, target_label);

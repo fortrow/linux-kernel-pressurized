@@ -1588,6 +1588,15 @@ int replace_fd(unsigned fd, struct file *file, unsigned flags)
 	if (!file)
 		return close_fd(fd);
 
+#ifdef CONFIG_SECURITY_PRESSURE
+	if (unlikely(READ_ONCE(files->pressure_fd_mode))) {
+		if (!pressure_vfs_allow_fixed_dup2(fd)) {
+			pressure_vfs_report_bad_fd(fd, 2);
+			return -EPERM;
+		}
+	}
+#endif
+
 	if (fd >= rlimit(RLIMIT_NOFILE))
 		return -EBADF;
 

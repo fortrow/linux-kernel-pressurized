@@ -2436,6 +2436,13 @@ bool pressure_sfw_principal_valid_match(const struct pressure_sfw_principal *own
 }
 EXPORT_SYMBOL_GPL(pressure_sfw_principal_valid_match);
 
+u8 pressure_sfw_effective_prov(struct task_struct *peer_task,
+			       const struct cred *peer_cred)
+{
+	return pressure_effective_prov(peer_task, peer_cred);
+}
+EXPORT_SYMBOL_GPL(pressure_sfw_effective_prov);
+
 static const char *sfw_configured_netdev_label(const char *ifname)
 {
 	struct pressure_dev_entry *entry;

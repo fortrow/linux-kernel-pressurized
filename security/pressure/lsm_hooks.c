@@ -172,6 +172,74 @@ static int pressure_ptrace_traceme(struct task_struct *parent)
 	return 0;
 }
 
+static int pressure_task_kill(struct task_struct *p,
+			      struct kernel_siginfo *info, int sig,
+			      const struct cred *cred)
+{
+	const struct cred *scred = cred ? cred : current_cred();
+	const struct pressure_cred_blob *scb = pressure_cred(scred);
+	const struct cred *tcred;
+	const struct pressure_cred_blob *tcb;
+	u8 sprov, tprov;
+	bool target_is_authd = false;
+	bool same_domain = false;
+	bool parent_to_child = false;
+
+	if (!p || info == SEND_SIG_PRIV || (current->flags & PF_KTHREAD))
+		return 0;
+	if (!cred && same_thread_group(current, p))
+		return 0;
+	if (sig == SIGCHLD &&
+	    (info == SEND_SIG_NOINFO || (info && info->si_code > 0)))
+		return 0;
+
+	sprov = cred ? (scb ? scb->provenance : PRESSURE_PROV_PRELOGIN_LOCAL) :
+		pressure_effective_prov(current, scred);
+
+	rcu_read_lock();
+	tcred = __task_cred(p);
+	tcb = pressure_cred(tcred);
+	tprov = pressure_effective_prov(p, tcred);
+	if ((tcb && tcb->account_type == PRESSURE_ACCT_AUTHD) ||
+	    (READ_ONCE(pressure_authd_pid) > 0 &&
+	     task_tgid_nr(p) == READ_ONCE(pressure_authd_pid)))
+		target_is_authd = true;
+	if (scb && tcb && !strcmp(scb->label, tcb->label))
+		same_domain = true;
+	if (!cred && p->real_parent &&
+	    same_thread_group(rcu_dereference(p->real_parent), current))
+		parent_to_child = true;
+	rcu_read_unlock();
+
+	/* Hard-stop SIGKILL/SIGSTOP/signals against pressure-authd */
+	if (target_is_authd &&
+	    (!scb || scb->account_type != PRESSURE_ACCT_AUTHD) &&
+	    (cred || !pressure_caller_is_local_admin())) {
+		pressure_record_violation(current, PVIO_VAULT_ACCESS,
+					  task_tgid_nr(p),
+					  "kill_authd_blocked");
+		return READ_ONCE(pressure_enforce) ? -EPERM : 0;
+	}
+
+	/* Block REMOTE tasks from signaling LOCAL processes */
+	if (sprov == PRESSURE_PROV_REMOTE && tprov != PRESSURE_PROV_REMOTE) {
+		pressure_record_violation(current, PVIO_POLICY_DENY,
+					  task_tgid_nr(p),
+					  "remote_kill_local_blocked");
+		return READ_ONCE(pressure_enforce) ? -EPERM : 0;
+	}
+
+	/* Confined daemons may only signal same-domain peers or direct children */
+	if (scb && scb->confined && scb->account_type == PRESSURE_ACCT_DAEMON &&
+	    !same_domain && !parent_to_child) {
+		pressure_record_violation(current, PVIO_POLICY_DENY,
+					  task_tgid_nr(p),
+					  "cross_domain_kill_blocked");
+		return READ_ONCE(pressure_enforce) ? -EPERM : 0;
+	}
+	return 0;
+}
+
 static bool caller_may_load_kernel_code(void)
 {
 	const struct cred *cred = current_cred();
@@ -678,17 +746,17 @@ static int pressure_inode_setxattr(struct mnt_idmap *idmap,
 				   struct dentry *dentry, const char *name,
 				   const void *value, size_t size, int flags)
 {
-	const struct cred *cred = current_cred();
-	const struct pressure_cred_blob *cb = pressure_cred(cred);
-	u8 prov = pressure_effective_prov(current, cred);
+	(void)idmap;
+	(void)dentry;
+	(void)value;
+	(void)size;
+	(void)flags;
 
 	if (strcmp(name, XATTR_NAME_PRESSURE) != 0)
 		return 0;
 
-	/* Only local admin (sure) or pressure-authd may write security.pressure */
-	if (prov == PRESSURE_PROV_REMOTE ||
-	    (cb && cb->confined && cb->account_type != PRESSURE_ACCT_AUTHD) ||
-	    !capable(CAP_MAC_ADMIN)) {
+	/* Enforce identical BOOT_SEALED / unconfined local-admin / authd gate as label_path */
+	if (!pressure_caller_is_local_admin()) {
 		pressure_record_violation(current, PVIO_POLICY_DENY, 0,
 					  "setxattr_pressure");
 		return -EPERM;
@@ -708,9 +776,48 @@ static void pressure_inode_post_setxattr(struct dentry *dentry,
 static int pressure_inode_removexattr(struct mnt_idmap *idmap,
 				      struct dentry *dentry, const char *name)
 {
-	if (strcmp(name, XATTR_NAME_PRESSURE) == 0 && !capable(CAP_MAC_ADMIN))
+	struct inode *inode = dentry ? d_inode(dentry) : NULL;
+	struct pressure_inode_blob *ib = inode ? pressure_inode(inode) : NULL;
+
+	(void)idmap;
+	if (strcmp(name, XATTR_NAME_PRESSURE) != 0)
+		return 0;
+
+	if (!pressure_caller_is_local_admin()) {
+		pressure_record_violation(current, PVIO_POLICY_DENY, 0,
+					  "removexattr_pressure");
 		return -EPERM;
+	}
+	if (READ_ONCE(pressure_stage) == PRESSURE_STAGE_BOOT_SEALED && ib &&
+	    (READ_ONCE(ib->flags) & (PRESSURE_FILE_PROTECTED |
+				     PRESSURE_FILE_AUTHD_VAULT |
+				     PRESSURE_FILE_HASH_PINNED))) {
+		pressure_record_violation(current, PVIO_POLICY_DENY,
+					  (u32)inode->i_ino,
+					  "removexattr_sealed_protected");
+		return -EPERM;
+	}
 	return 0;
+}
+
+static void pressure_inode_post_removexattr(struct dentry *dentry,
+					    const char *name)
+{
+	struct inode *inode = dentry ? d_inode(dentry) : NULL;
+	struct pressure_inode_blob *ib = inode ? pressure_inode(inode) : NULL;
+
+	if (ib && strcmp(name, XATTR_NAME_PRESSURE) == 0 && !ib->is_device) {
+		ib->flags &= ~PRESSURE_XATTR_FLAG_MASK;
+		ib->owner_pub_uid = 0;
+		ib->owner_kpriv_uid = 0;
+		ib->mls_min_level = 0;
+		ib->mls_max_level = 0;
+		ib->mls_cats = 0;
+		memset(ib->expected_sha256, 0, sizeof(ib->expected_sha256));
+		WRITE_ONCE(ib->hash_verified, false);
+		strscpy(ib->label, "obj:unlabeled", sizeof(ib->label));
+		pressure_bump_policy_gen_if_not_txn();
+	}
 }
 
 static int pressure_file_alloc_security(struct file *file)
@@ -720,6 +827,7 @@ static int pressure_file_alloc_security(struct file *file)
 	const struct pressure_cred_blob *cb = pressure_cred(cred);
 
 	if (fb) {
+		seqlock_init(&fb->cache_lock);
 		fb->file_pub_id = get_random_u64() | 1ULL;
 		fb->opener_kpriv_uid = cb ? cb->kpriv_uid : 0;
 		fb->opener_provenance = pressure_effective_prov(current, cred);
@@ -730,6 +838,8 @@ static int pressure_file_alloc_security(struct file *file)
 static int pressure_file_open(struct file *file)
 {
 	const struct cred *cred = current_cred();
+	const struct pressure_cred_blob *cb = pressure_cred(cred);
+	const char *slbl = (cb && cb->label[0]) ? cb->label : "subj:boot";
 	struct inode *inode = file_inode(file);
 	struct pressure_inode_blob *ib = pressure_inode(inode);
 	struct pressure_file_blob *fb = pressure_file(file);
@@ -746,6 +856,16 @@ static int pressure_file_open(struct file *file)
 	if (file->f_mode & FMODE_READ)
 		ev |= PEV_READ;
 	if (file->f_mode & FMODE_WRITE) {
+		if (ib && (READ_ONCE(ib->flags) & PRESSURE_FILE_HASH_PINNED) &&
+		    !pressure_caller_is_local_admin()) {
+			pressure_record_violation(current,
+						  PVIO_INTEGRITY_MISMATCH,
+						  (u32)inode->i_ino,
+						  ib->label[0] ? ib->label :
+						  "write_pinned_file");
+			if (READ_ONCE(pressure_enforce))
+				return -EACCES;
+		}
 		ev |= PEV_WRITE;
 		pressure_invalidate_inode_integrity(inode);
 	}
@@ -754,7 +874,7 @@ static int pressure_file_open(struct file *file)
 	if (rc < 0)
 		return rc;
 
-	if ((file->f_mode & FMODE_READ) && !(file->f_mode & FMODE_WRITE)) {
+	if ((file->f_mode & FMODE_READ) && !(file->f_flags & O_TRUNC)) {
 		rc = pressure_verify_file_integrity(file);
 		if (rc < 0)
 			return rc;
@@ -766,9 +886,14 @@ static int pressure_file_open(struct file *file)
 
 	rc = pressure_claim_dev_file(inode, fb);
 	if (rc == 0 && fb) {
+		write_seqlock(&fb->cache_lock);
 		fb->cached_prov = prov;
+		fb->cached_kpriv_uid = cb ? cb->kpriv_uid : 0;
+		fb->cached_session_priv_id = cb ? cb->session_priv_id : 0;
+		strscpy(fb->cached_subj, slbl, sizeof(fb->cached_subj));
 		fb->cached_allow_mask = ev & (PEV_READ | PEV_WRITE);
-		WRITE_ONCE(fb->cached_policy_gen, pressure_get_policy_gen());
+		fb->cached_policy_gen = pressure_get_policy_gen();
+		write_sequnlock(&fb->cache_lock);
 	}
 	return rc;
 }
@@ -781,6 +906,10 @@ static void pressure_file_release(struct file *file)
 static int pressure_file_permission(struct file *file, int mask)
 {
 	const struct cred *cred = current_cred();
+	const struct pressure_cred_blob *cb = pressure_cred(cred);
+	const char *slbl = (cb && cb->label[0]) ? cb->label : "subj:boot";
+	u64 cur_kpriv = cb ? cb->kpriv_uid : 0;
+	u64 cur_sess = cb ? cb->session_priv_id : 0;
 	struct inode *inode = file_inode(file);
 	struct pressure_inode_blob *ib = pressure_inode(inode);
 	struct pressure_file_blob *fb = pressure_file(file);
@@ -792,19 +921,38 @@ static int pressure_file_permission(struct file *file, int mask)
 	if (mask & MAY_WRITE)
 		pressure_invalidate_inode_integrity(inode);
 
-	/* O(1) lockless per-open-FD fast path when policy_gen & provenance match */
+	/*
+	 * O(1) seqlock-protected per-open-FD fast path: requires exact match on
+	 * policy_gen, provenance, subject label, secret kpriv_uid, and active
+	 * session_priv_id so inherited or SCM_RIGHTS-passed FDs never bypass
+	 * cross-domain rules or post-logout session revocation!
+	 */
 	if (fb && ib && !ib->is_device && !S_ISSOCK(inode->i_mode) &&
 	    !(ib->flags & (PRESSURE_FILE_AUTHD_VAULT |
-			   PRESSURE_FILE_USER_PRIVATE)) &&
-	    READ_ONCE(fb->cached_policy_gen) == cur_gen &&
-	    fb->cached_prov == prov &&
-	    (fb->cached_allow_mask & ev) == ev) {
-		if ((mask & MAY_WRITE) && S_ISREG(inode->i_mode) &&
-		    !(current->flags & PF_KTHREAD) &&
-		    prov == PRESSURE_PROV_REMOTE)
-			WRITE_ONCE(ib->flags,
-				   ib->flags | PRESSURE_INODE_REMOTE_WRITTEN);
-		return 0;
+			   PRESSURE_FILE_USER_PRIVATE))) {
+		unsigned int seq;
+		bool cache_hit = false;
+
+		do {
+			seq = read_seqbegin(&fb->cache_lock);
+			cache_hit = (fb->cached_policy_gen == cur_gen &&
+				     fb->cached_prov == prov &&
+				     fb->cached_kpriv_uid == cur_kpriv &&
+				     fb->cached_session_priv_id == cur_sess &&
+				     (fb->cached_allow_mask & ev) == ev &&
+				     strcmp(fb->cached_subj, slbl) == 0);
+		} while (read_seqretry(&fb->cache_lock, seq));
+
+		if (cache_hit &&
+		    (cur_sess == 0 || pressure_session_is_active(cur_sess))) {
+			if ((mask & MAY_WRITE) && S_ISREG(inode->i_mode) &&
+			    !(current->flags & PF_KTHREAD) &&
+			    prov == PRESSURE_PROV_REMOTE)
+				WRITE_ONCE(ib->flags,
+					   ib->flags |
+					   PRESSURE_INODE_REMOTE_WRITTEN);
+			return 0;
+		}
 	}
 
 	rc = pressure_check_inode_access(cred, inode, ev);
@@ -815,13 +963,21 @@ static int pressure_file_permission(struct file *file, int mask)
 			WRITE_ONCE(ib->flags,
 				   ib->flags | PRESSURE_INODE_REMOTE_WRITTEN);
 		if (fb) {
+			write_seqlock(&fb->cache_lock);
 			if (fb->cached_prov != prov ||
-			    READ_ONCE(fb->cached_policy_gen) != cur_gen)
+			    fb->cached_policy_gen != cur_gen ||
+			    fb->cached_kpriv_uid != cur_kpriv ||
+			    fb->cached_session_priv_id != cur_sess ||
+			    strcmp(fb->cached_subj, slbl) != 0)
 				fb->cached_allow_mask = ev;
 			else
 				fb->cached_allow_mask |= ev;
 			fb->cached_prov = prov;
-			WRITE_ONCE(fb->cached_policy_gen, cur_gen);
+			fb->cached_kpriv_uid = cur_kpriv;
+			fb->cached_session_priv_id = cur_sess;
+			strscpy(fb->cached_subj, slbl, sizeof(fb->cached_subj));
+			fb->cached_policy_gen = cur_gen;
+			write_sequnlock(&fb->cache_lock);
 		}
 	}
 	return rc;
@@ -913,12 +1069,18 @@ static int pressure_file_receive(struct file *file)
 		struct socket *sock = sock_from_file(file);
 		if (is_local_proxy_socket(sock))
 			return -EACCES;
-		if (sock && sock->sk && sock->sk->sk_family == AF_UNIX &&
-		    READ_ONCE(pressure_enforce)) {
-			int urc = check_unix_fd_transfer(sock->sk,
-							 "unix_scm_recv");
-			if (urc < 0)
-				return urc;
+		if (sock && sock->sk && sock->sk->sk_family == AF_UNIX) {
+			int mrc = pressure_check_mls_unix(
+				cred, pressure_sock(sock->sk),
+				PUNIX_OP_PASS_FD | PUNIX_OP_RECV);
+			if (mrc < 0)
+				return mrc;
+			if (READ_ONCE(pressure_enforce)) {
+				int urc = check_unix_fd_transfer(
+					sock->sk, "unix_scm_recv");
+				if (urc < 0)
+					return urc;
+			}
 		}
 	}
 
@@ -1008,7 +1170,10 @@ static int pressure_mmap_file(struct file *file, unsigned long reqprot,
 
 	(void)reqprot;
 	if ((prot & PROT_EXEC) &&
-	    ((prot & PROT_WRITE) || (!file && prov == PRESSURE_PROV_REMOTE))) {
+	    ((prot & PROT_WRITE) ||
+	     (!file && (prov == PRESSURE_PROV_REMOTE ||
+			READ_ONCE(pressure_policy_mode) ==
+			PRESSURE_MODE_STRICT)))) {
 		if (file || !caller_anon_jit_allowed(cred, prov)) {
 			pressure_record_violation(current, PVIO_REMOTE_WX_MMAP,
 						  (u32)prot,
@@ -2130,27 +2295,52 @@ static int pressure_socket_recvmsg(struct socket *sock, struct msghdr *msg,
 		pressure_taint_task_remote(current);
 		return 0;
 	}
-	if (sock->sk->sk_family == AF_UNIX && READ_ONCE(pressure_enforce)) {
+	if (sock->sk->sk_family == AF_UNIX) {
 		const struct cred *cred = current_cred();
-		const char *slbl = current_subj_label(cred);
-		u8 prov = pressure_effective_prov(current, cred);
-		struct pressure_sock_blob *sb = pressure_sock(sock->sk);
-		u16 stype = sock->sk->sk_type;
-		const char *ep = (sb && sb->bound_addr[0]) ? sb->bound_addr :
-				 (sb && sb->peer_addr[0]) ? sb->peer_addr :
-				 "unbound";
-		const char *peer = (sb && sb->peer_label[0]) ?
-				   sb->peer_label : "*";
-		char caller_dev[32];
-		bool matched = false;
 
-		pressure_get_unix_session_dev(cred, caller_dev, sizeof(caller_dev));
-		if (!pressure_unix_eval_rule(slbl, stype, PUNIX_OP_RECV,
-					     ep, peer, caller_dev, prov,
-					     &matched)) {
-			pressure_record_unix_denial(stype, PUNIX_OP_RECV, ep,
-							    slbl, caller_dev, peer);
-			return -EACCES;
+		if (READ_ONCE(pressure_policy_mode) == PRESSURE_MODE_MLS) {
+			struct sock *peer_sk;
+
+			unix_state_lock(sock->sk);
+			peer_sk = unix_peer(sock->sk);
+			if (peer_sk)
+				sock_hold(peer_sk);
+			unix_state_unlock(sock->sk);
+			if (peer_sk) {
+				int mrc = pressure_check_mls_unix(
+					cred, pressure_sock(peer_sk),
+					PUNIX_OP_RECV);
+				sock_put(peer_sk);
+				if (mrc < 0)
+					return mrc;
+			}
+		}
+		if (READ_ONCE(pressure_enforce)) {
+			const char *slbl = current_subj_label(cred);
+			u8 prov = pressure_effective_prov(current, cred);
+			struct pressure_sock_blob *sb = pressure_sock(sock->sk);
+			u16 stype = sock->sk->sk_type;
+			const char *ep = (sb && sb->bound_addr[0]) ?
+					 sb->bound_addr :
+					 (sb && sb->peer_addr[0]) ?
+					 sb->peer_addr : "unbound";
+			const char *peer = (sb && sb->peer_label[0]) ?
+					   sb->peer_label : "*";
+			char caller_dev[32];
+			bool matched = false;
+
+			pressure_get_unix_session_dev(cred, caller_dev,
+						      sizeof(caller_dev));
+			if (!pressure_unix_eval_rule(slbl, stype,
+						     PUNIX_OP_RECV, ep, peer,
+						     caller_dev, prov,
+						     &matched)) {
+				pressure_record_unix_denial(stype,
+							    PUNIX_OP_RECV, ep,
+							    slbl, caller_dev,
+							    peer);
+				return -EACCES;
+			}
 		}
 	}
 	return 0;
@@ -2168,6 +2358,7 @@ static struct security_hook_list pressure_hooks[] __ro_after_init = {
 	LSM_HOOK_INIT(task_alloc, pressure_task_alloc),
 	LSM_HOOK_INIT(ptrace_access_check, pressure_ptrace_access_check),
 	LSM_HOOK_INIT(ptrace_traceme, pressure_ptrace_traceme),
+	LSM_HOOK_INIT(task_kill, pressure_task_kill),
 	LSM_HOOK_INIT(kernel_read_file, pressure_kernel_read_file),
 	LSM_HOOK_INIT(kernel_load_data, pressure_kernel_load_data),
 	LSM_HOOK_INIT(userns_create, pressure_userns_create),
@@ -2191,6 +2382,7 @@ static struct security_hook_list pressure_hooks[] __ro_after_init = {
 	LSM_HOOK_INIT(inode_setxattr, pressure_inode_setxattr),
 	LSM_HOOK_INIT(inode_post_setxattr, pressure_inode_post_setxattr),
 	LSM_HOOK_INIT(inode_removexattr, pressure_inode_removexattr),
+	LSM_HOOK_INIT(inode_post_removexattr, pressure_inode_post_removexattr),
 	LSM_HOOK_INIT(file_alloc_security, pressure_file_alloc_security),
 	LSM_HOOK_INIT(file_open, pressure_file_open),
 	LSM_HOOK_INIT(file_release, pressure_file_release),

@@ -68,11 +68,40 @@ static void make_safe_label(const char *prefix, const char *raw,
 	out[oi] = '\0';
 }
 
-static void emit_file_stmt(FILE *out, const char *path, const char *label,
+static bool valid_subj_arg(const char *s)
+{
+	static const char allowed[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+	size_t len;
+
+	if (!s || strncmp(s, "subj:", 5) != 0 || !s[5])
+		return false;
+	len = strlen(s);
+	return len < 32 && strspn(s + 5, allowed) == len - 5;
+}
+
+static bool safe_pr_path(const char *path)
+{
+	if (!path || path[0] != '/')
+		return false;
+	for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+		if (*p < 0x20 || *p == 0x7f || *p == '"')
+			return false;
+	}
+	return true;
+}
+
+static bool emit_file_stmt(FILE *out, const char *path, const char *label,
 			   bool pin_sha256, const char *mls_spec)
 {
 	char hex[65];
 	uint8_t raw[32];
+
+	if (!safe_pr_path(path)) {
+		fprintf(stderr, "sure: skipping path with unsafe characters: %s\n",
+			path ? path : "(null)");
+		return false;
+	}
 
 	fprintf(out, "file \"%s\" label %s", path, label);
 	if (pin_sha256 && sure_sha256_file(path, raw, hex) == 0)
@@ -80,6 +109,7 @@ static void emit_file_stmt(FILE *out, const char *path, const char *label,
 	if (mls_spec && mls_spec[0])
 		fprintf(out, " mls \"%s\"", mls_spec);
 	fprintf(out, " optional;\n");
+	return true;
 }
 
 /* =========================================================================
@@ -220,19 +250,27 @@ static void inspect_symbol_name(struct elf_caps *ec, const char *sym)
 		ec->has_pty = true;
 }
 
+static inline bool elf_region_ok(uint64_t off, uint64_t len, size_t total)
+{
+	return off <= total && len <= total - off;
+}
+
 static uint64_t vaddr_to_offset(const Elf64_Ehdr *eh, const uint8_t *map,
 				size_t sz, uint64_t vaddr)
 {
 	if (eh->e_phoff == 0 ||
-	    eh->e_phoff + (size_t)eh->e_phnum * sizeof(Elf64_Phdr) > sz)
+	    !elf_region_ok(eh->e_phoff,
+			   (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr), sz))
 		return 0;
 	const Elf64_Phdr *ph = (const Elf64_Phdr *)(map + eh->e_phoff);
 	for (uint16_t i = 0; i < eh->e_phnum; i++) {
 		if (ph[i].p_type == PT_LOAD &&
 		    vaddr >= ph[i].p_vaddr &&
-		    vaddr < ph[i].p_vaddr + ph[i].p_filesz) {
-			uint64_t off = ph[i].p_offset + (vaddr - ph[i].p_vaddr);
-			return off < sz ? off : 0;
+		    (vaddr - ph[i].p_vaddr) < ph[i].p_filesz) {
+			uint64_t rel = vaddr - ph[i].p_vaddr;
+			if (!elf_region_ok(ph[i].p_offset, rel + 1, sz))
+				return 0;
+			return ph[i].p_offset + rel;
 		}
 	}
 	return 0;
@@ -281,17 +319,20 @@ static int parse_elf_single(const char *path, struct elf_caps *ec,
 	size_t dyn_cnt = 0;
 
 	if (eh->e_phoff &&
-	    eh->e_phoff + (size_t)eh->e_phnum * sizeof(Elf64_Phdr) <= sz) {
+	    elf_region_ok(eh->e_phoff,
+			  (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr), sz)) {
 		const Elf64_Phdr *ph = (const Elf64_Phdr *)(map + eh->e_phoff);
 		for (uint16_t i = 0; i < eh->e_phnum; i++) {
 			if (ph[i].p_type == PT_INTERP && depth == 0 &&
-			    ph[i].p_offset + ph[i].p_filesz <= sz &&
-			    ph[i].p_filesz < sizeof(ec->interp)) {
+			    ph[i].p_filesz >= 1 &&
+			    ph[i].p_filesz < sizeof(ec->interp) &&
+			    elf_region_ok(ph[i].p_offset, ph[i].p_filesz, sz)) {
 				memcpy(ec->interp, map + ph[i].p_offset,
 				       (size_t)ph[i].p_filesz);
 				ec->interp[ph[i].p_filesz - 1] = '\0';
 			} else if (ph[i].p_type == PT_DYNAMIC &&
-				   ph[i].p_offset + ph[i].p_filesz <= sz) {
+				   elf_region_ok(ph[i].p_offset,
+						 ph[i].p_filesz, sz)) {
 				has_pt_dynamic = true;
 				dyn = (const Elf64_Dyn *)(map + ph[i].p_offset);
 				dyn_cnt = (size_t)(ph[i].p_filesz / sizeof(Elf64_Dyn));
@@ -304,25 +345,30 @@ static int parse_elf_single(const char *path, struct elf_caps *ec,
 
 	/* Parse section headers for symbol tables and Go build/pcln tables */
 	if (eh->e_shoff &&
-	    eh->e_shoff + (size_t)eh->e_shnum * sizeof(Elf64_Shdr) <= sz) {
+	    elf_region_ok(eh->e_shoff,
+			  (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr), sz)) {
 		const Elf64_Shdr *sh = (const Elf64_Shdr *)(map + eh->e_shoff);
 		const char *shstr = NULL;
 		size_t shstr_sz = 0;
 
 		if (eh->e_shstrndx < eh->e_shnum &&
-		    sh[eh->e_shstrndx].sh_offset + sh[eh->e_shstrndx].sh_size <= sz) {
+		    elf_region_ok(sh[eh->e_shstrndx].sh_offset,
+				  sh[eh->e_shstrndx].sh_size, sz)) {
 			shstr = (const char *)(map + sh[eh->e_shstrndx].sh_offset);
 			shstr_sz = (size_t)sh[eh->e_shstrndx].sh_size;
 		}
 
 		for (uint16_t i = 0; i < eh->e_shnum; i++) {
 			if (shstr && sh[i].sh_name < shstr_sz) {
+				size_t rem = shstr_sz - sh[i].sh_name;
 				const char *sname = shstr + sh[i].sh_name;
-				if (!strcmp(sname, ".gopclntab") ||
-				    !strcmp(sname, ".go.buildinfo")) {
+				if (strnlen(sname, rem) < rem &&
+				    (!strcmp(sname, ".gopclntab") ||
+				     !strcmp(sname, ".go.buildinfo"))) {
 					ec->is_static_or_go = true;
 					if (inspect_syms &&
-					    sh[i].sh_offset + sh[i].sh_size <= sz) {
+					    elf_region_ok(sh[i].sh_offset,
+							  sh[i].sh_size, sz)) {
 						const uint8_t *gb = map + sh[i].sh_offset;
 						size_t gsz = (size_t)sh[i].sh_size;
 						if (memmem(gb, gsz, "os/exec.", 8) ||
@@ -339,9 +385,10 @@ static int parse_elf_single(const char *path, struct elf_caps *ec,
 				continue;
 			if ((sh[i].sh_type == SHT_DYNSYM || sh[i].sh_type == SHT_SYMTAB) &&
 			    sh[i].sh_link < eh->e_shnum &&
-			    sh[i].sh_offset + sh[i].sh_size <= sz) {
+			    elf_region_ok(sh[i].sh_offset, sh[i].sh_size, sz)) {
 				const Elf64_Shdr *str_sh = &sh[sh[i].sh_link];
-				if (str_sh->sh_offset + str_sh->sh_size > sz)
+				if (!elf_region_ok(str_sh->sh_offset,
+						   str_sh->sh_size, sz))
 					continue;
 				const char *strs = (const char *)(map + str_sh->sh_offset);
 				size_t strs_sz = (size_t)str_sh->sh_size;
@@ -353,10 +400,14 @@ static int parse_elf_single(const char *path, struct elf_caps *ec,
 					if (syms[k].st_name == 0 ||
 					    syms[k].st_name >= strs_sz)
 						continue;
+					size_t srem = strs_sz - syms[k].st_name;
+					const char *sym_s = strs + syms[k].st_name;
+					if (strnlen(sym_s, srem) >= srem)
+						continue;
 					/* Imported symbols (SHN_UNDEF) or Go static funcs */
 					if (syms[k].st_shndx == SHN_UNDEF ||
 					    ec->is_static_or_go)
-						inspect_symbol_name(ec, strs + syms[k].st_name);
+						inspect_symbol_name(ec, sym_s);
 				}
 			}
 		}
@@ -376,20 +427,24 @@ static int parse_elf_single(const char *path, struct elf_caps *ec,
 				strsz = dyn[i].d_un.d_val;
 		}
 		uint64_t stroff = strtab_va ? vaddr_to_offset(eh, map, sz, strtab_va) : 0;
-		if (stroff && stroff + strsz <= sz) {
+		if (stroff && strsz > 0 && elf_region_ok(stroff, strsz, sz)) {
 			const char *dstr = (const char *)(map + stroff);
 			for (size_t i = 0; i < dyn_cnt && dyn[i].d_tag != DT_NULL; i++) {
-				if ((dyn[i].d_tag == DT_RPATH ||
-				     dyn[i].d_tag == DT_RUNPATH) &&
-				    dyn[i].d_un.d_val < strsz) {
+				uint64_t v = dyn[i].d_un.d_val;
+				if (v >= strsz)
+					continue;
+				size_t drem = (size_t)(strsz - v);
+				if (strnlen(dstr + v, drem) >= drem)
+					continue;
+				if (dyn[i].d_tag == DT_RPATH ||
+				    dyn[i].d_tag == DT_RUNPATH) {
 					snprintf(rpath, sizeof(rpath), "%s",
-						 dstr + dyn[i].d_un.d_val);
+						 dstr + v);
 				} else if (dyn[i].d_tag == DT_NEEDED &&
-					   dyn[i].d_un.d_val < strsz &&
 					   needed_cnt < 64) {
 					snprintf(needed[needed_cnt++],
 						 sizeof(needed[0]), "%s",
-						 dstr + dyn[i].d_un.d_val);
+						 dstr + v);
 				}
 			}
 		}
@@ -434,9 +489,19 @@ int sure_cmd_analyze_elf(int argc, char **argv)
 		fprintf(stderr, "Usage: sure analyze-elf <binary> [--subject subj:...] [--pin-sha256] [--out file.pr]\n");
 		return 1;
 	}
+	if (subj_arg && !valid_subj_arg(subj_arg)) {
+		fprintf(stderr, "sure analyze-elf: invalid --subject '%s' (expected subj:<A-Za-z0-9_->)\n",
+			subj_arg);
+		return 1;
+	}
 
 	char real_bin[PATH_MAX];
 	const char *target_bin = realpath(bin_path, real_bin) ? real_bin : bin_path;
+	if (!safe_pr_path(target_bin)) {
+		fprintf(stderr, "sure analyze-elf: binary path '%s' contains unsafe characters\n",
+			target_bin);
+		return 1;
+	}
 
 	struct elf_caps ec;
 	memset(&ec, 0, sizeof(ec));
@@ -636,6 +701,43 @@ static bool buf_has(const uint8_t *buf, size_t sz, const char *needle)
 	return memmem(buf, sz, needle, strlen(needle)) != NULL;
 }
 
+static bool buf_has_backtick_exec(const uint8_t *buf, size_t sz)
+{
+	bool in_sq = false, in_dq = false, in_bt = false;
+
+	for (size_t i = 0; i < sz; i++) {
+		unsigned char c = buf[i];
+		if (!in_sq && !in_dq && !in_bt) {
+			if (c == '#' || (c == '/' && i + 1 < sz && buf[i + 1] == '/')) {
+				while (i < sz && buf[i] != '\n')
+					i++;
+				continue;
+			}
+			if (c == '/' && i + 1 < sz && buf[i + 1] == '*') {
+				i += 2;
+				while (i + 1 < sz && !(buf[i] == '*' && buf[i + 1] == '/'))
+					i++;
+				i++;
+				continue;
+			}
+		}
+		if (c == '\\' && (in_sq || in_dq || in_bt)) {
+			i++;
+			continue;
+		}
+		if (c == '\'' && !in_dq && !in_bt)
+			in_sq = !in_sq;
+		else if (c == '"' && !in_sq && !in_bt)
+			in_dq = !in_dq;
+		else if (c == '`' && !in_sq && !in_dq) {
+			if (in_bt)
+				return true;
+			in_bt = true;
+		}
+	}
+	return false;
+}
+
 static void add_shell_cmd(struct runtime_scan *rs, const char *tok)
 {
 	static const char * const builtins[] = {
@@ -801,7 +903,10 @@ static void scan_single_file(struct runtime_scan *rs, const char *path)
 		return;
 
 	enum runtime_lang lang = detect_lang_by_ext_or_shebang(path, buf, sz);
-	if (lang == LANG_UNKNOWN) {
+	if (lang == LANG_UNKNOWN || !safe_pr_path(path)) {
+		if (lang != LANG_UNKNOWN)
+			fprintf(stderr, "sure scan-runtime: skipping file with unsafe characters: %s\n",
+				path);
 		munmap((void *)buf, sz);
 		return;
 	}
@@ -818,7 +923,7 @@ static void scan_single_file(struct runtime_scan *rs, const char *path)
 		if (buf_has(buf, sz, "shell_exec") || buf_has(buf, sz, "passthru") ||
 		    buf_has(buf, sz, "proc_open") || buf_has(buf, sz, "pcntl_exec") ||
 		    buf_has(buf, sz, "popen(") || buf_has(buf, sz, "system(") ||
-		    buf_has(buf, sz, "exec("))
+		    buf_has(buf, sz, "exec(") || buf_has_backtick_exec(buf, sz))
 			rs->needs_exec = true;
 		if (buf_has(buf, sz, "eval(") || buf_has(buf, sz, "unserialize(") ||
 		    buf_has(buf, sz, "create_function") || buf_has(buf, sz, "phar://"))
@@ -883,7 +988,7 @@ static void scan_single_file(struct runtime_scan *rs, const char *path)
 		rs->needs_socketpair = true;
 		if (buf_has(buf, sz, "Open3") || buf_has(buf, sz, "IO.popen") ||
 		    buf_has(buf, sz, "Kernel.system") || buf_has(buf, sz, "system(") ||
-		    buf_has(buf, sz, "Process.spawn"))
+		    buf_has(buf, sz, "Process.spawn") || buf_has_backtick_exec(buf, sz))
 			rs->needs_exec = true;
 		if (buf_has(buf, sz, "Fiddle") || buf_has(buf, sz, "FFI")) {
 			rs->needs_jit = true;
@@ -900,7 +1005,8 @@ static void scan_single_file(struct runtime_scan *rs, const char *path)
 	case LANG_PERL:
 		rs->needs_socketpair = true;
 		if (buf_has(buf, sz, "system(") || buf_has(buf, sz, "IPC::Open") ||
-		    buf_has(buf, sz, "qx/") || buf_has(buf, sz, "exec("))
+		    buf_has(buf, sz, "qx/") || buf_has(buf, sz, "exec(") ||
+		    buf_has_backtick_exec(buf, sz))
 			rs->needs_exec = true;
 		if (buf_has(buf, sz, "IO::Socket") || buf_has(buf, sz, "LWP::") ||
 		    buf_has(buf, sz, "HTTP::Tiny") || buf_has(buf, sz, "Socket"))
@@ -1044,6 +1150,11 @@ int sure_cmd_scan_runtime(int argc, char **argv)
 	}
 	if (!target_path) {
 		fprintf(stderr, "Usage: sure scan-runtime <path> [--subject subj:...] [--pin-sha256] [--out file.pr]\n");
+		return 1;
+	}
+	if (subj_arg && !valid_subj_arg(subj_arg)) {
+		fprintf(stderr, "sure scan-runtime: invalid --subject '%s' (expected subj:<A-Za-z0-9_->)\n",
+			subj_arg);
 		return 1;
 	}
 

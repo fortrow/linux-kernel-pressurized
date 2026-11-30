@@ -362,9 +362,18 @@ static bool valid_passwd_field(const char *s)
 	for (; *s; s++) {
 		unsigned char c = (unsigned char)*s;
 
-		if (c == ':' || c == '\n' || c == '\r' || c < 0x20 || c == 0x7f)
+		if (c == ':' || c <= 0x20 || c >= 0x7f)
 			return false;
 	}
+	return true;
+}
+
+static bool valid_home_path(const char *s)
+{
+	if (!s || s[0] != '/' || !valid_passwd_field(s))
+		return false;
+	if (strstr(s, "/../") || strcmp(s, "/") == 0)
+		return false;
 	return true;
 }
 
@@ -1429,9 +1438,18 @@ static int register_account_in_kernel(const struct vault_account *acc)
 	mkdir("/home", 0755);
 	mkdir("/var", 0755);
 	mkdir("/var/lib", 0755);
-	mkdir(acc->home_dir, 0700);
-	if (chown(acc->home_dir, acc->pub_uid, acc->pub_gid) < 0) {
-		/* best-effort ownership sync */
+	if (mkdir(acc->home_dir, 0700) < 0 && errno != EEXIST)
+		return -errno;
+	{
+		int hfd = open(acc->home_dir,
+			       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (hfd < 0)
+			return -errno;
+		if (fchown(hfd, acc->pub_uid, acc->pub_gid) < 0) {
+			/* best-effort ownership sync */
+		}
+		(void)fchmod(hfd, 0700);
+		close(hfd);
 	}
 
 	/* Hard-stop lock directory in kernel to this user/daemon's secret kpriv_uid! */
@@ -1480,7 +1498,7 @@ static void handle_client(int cfd)
 				 "invalid or reserved POSIX username");
 			break;
 		}
-		if ((req.home_dir[0] && !valid_passwd_field(req.home_dir)) ||
+		if ((req.home_dir[0] && !valid_home_path(req.home_dir)) ||
 		    (req.label[0] && !valid_pressure_label(req.label))) {
 			resp.status = -EINVAL;
 			snprintf(resp.message, sizeof(resp.message),
@@ -1683,6 +1701,16 @@ static void handle_client(int cfd)
 		struct vault_account *acc = find_account(req.username);
 		uint8_t cand_hash[PASSWORD_HASH_LEN];
 
+		/*
+		 * Only root login/PAM helpers (login, sshd, setuid-root press)
+		 * may mint kernel UID tickets or bind physical TTY seats.
+		 */
+		if (req.target_pid < 0 || (req.target_pid > 0 && peer.uid != 0)) {
+			resp.status = -EPERM;
+			snprintf(resp.message, sizeof(resp.message),
+				 "only root login services may mint session tickets");
+			break;
+		}
 		if (!acc || acc->is_daemon) {
 			resp.status = -EACCES;
 			break;
@@ -1690,6 +1718,7 @@ static void handle_client(int cfd)
 		if (derive_password_hash(req.password, acc->salt, cand_hash, acc->password_kdf) < 0 ||
 		    CRYPTO_memcmp(cand_hash, acc->pass_hash, PASSWORD_HASH_LEN) != 0) {
 			OPENSSL_cleanse(cand_hash, sizeof(cand_hash));
+			usleep(100000);
 			resp.status = -EACCES;
 			snprintf(resp.message, sizeof(resp.message),
 				 "invalid credentials");
@@ -1707,13 +1736,22 @@ static void handle_client(int cfd)
 			unsigned int maj = 0, min = 0;
 			struct stat st;
 			bool is_remote = req.force_remote || (req.rhost[0] != '\0');
+			char resolved_tty[80] = "";
 			char grant_cmd[192];
 
-			if (req.tty_path[0] && stat(req.tty_path, &st) == 0 &&
+			if (req.tty_path[0]) {
+				if (req.tty_path[0] == '/')
+					snprintf(resolved_tty, sizeof(resolved_tty),
+						 "%s", req.tty_path);
+				else
+					snprintf(resolved_tty, sizeof(resolved_tty),
+						 "/dev/%s", req.tty_path);
+			}
+			if (resolved_tty[0] && stat(resolved_tty, &st) == 0 &&
 			    S_ISCHR(st.st_mode)) {
 				maj = major(st.st_rdev);
 				min = minor(st.st_rdev);
-				if (strncmp(req.tty_path, "/dev/pts/", 9) == 0 &&
+				if (strncmp(resolved_tty, "/dev/pts/", 9) == 0 &&
 				    req.rhost[0] != '\0')
 					is_remote = true;
 			}
